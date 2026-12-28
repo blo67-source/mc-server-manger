@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check executable bit and syntax
+        run: |
+          test -x scripts/mc-manager.sh
+          bash -n scripts/mc-manager.sh
+          bash -n tests/test_mc_manager.sh
+
+      - name: Run ShellCheck
+        run: shellcheck -S warning scripts/mc-manager.sh tests/test_mc_manager.sh
+
+      - name: Run unit tests
+        run: bash tests/test_mc_manager.sh
