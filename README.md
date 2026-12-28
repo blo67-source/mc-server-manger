@@ -6,17 +6,17 @@ A lightweight Bash + zero-dependency Web UI manager for self-hosted **Fabric** M
 
 ## Features
 
-- **Fabric-first setup**: Install or update the official Fabric server launcher JAR directly from `meta.fabricmc.net` (`fabric-install`, `update-jar`)
+- **Multi-loader & Pumpkin setup**: Install or update **Fabric**, **Quilt**, **Paper**, **Folia**, **Purpur**, **Vanilla**, **Forge**, **NeoForge**, or **Pumpkin** (native Rust binary, no Java required) from CLI (`loaders`, `install <type>`, `fabric-install`, `update-jar`) or the Web UI
 - **Mod management**: List, upload/add, enable, disable, and remove `.jar` mods in `${MC_DIR}/mods` from CLI or Web UI
-- **Zero-dependency Web UI** (`scripts/mc-ui.py`): Dark, responsive browser dashboard powered by Python 3's standard library — live status & resource stats, console log viewer with filtering & command history, mod drag-and-drop uploads, backups & restore, and Fabric version selectors
+- **Zero-dependency Web UI** (`scripts/mc-ui.py`): Dark, responsive browser dashboard powered by Python 3's standard library — live status & resource stats, console log viewer with filtering & command history, mod drag-and-drop uploads, backups & restore, and multi-loader Server Setup
 - **Safe operations**: Exact `screen` session matching, timeout-aware graceful shutdown, live-safe backups (`save-off` / `save-all flush` / `save-on`), atomic archive writes, retention pruning, JSON-escaped webhooks, optional `UI_TOKEN` auth, and `systemd` unit generation
 
 ## Requirements
 
 - Linux with Bash 4+ and Python 3.9+
-- `java` and `screen`
+- `java` (not required for **Pumpkin**) and `screen`
 - `tar`, `find`, `sort`, `pgrep`, `ps`
-- Optional: `curl` (Fabric downloads, webhooks, mod URLs), `sha256sum` & `unzip` (archive verification), `systemctl` (`install-service`)
+- Optional: `curl` (downloads, webhooks, mod URLs), `sha256sum` & `unzip` (archive verification), `systemctl` (`install-service`)
 
 ## Quick Start
 
@@ -26,10 +26,15 @@ cd mc-server-manger
 cp .env.example .env
 # Edit .env with your MC_DIR, BACKUP_DIR, RAM limits, etc.
 
-# Install the latest stable Fabric server JAR
-./scripts/mc-manager.sh fabric-install
+# List supported loaders (fabric, quilt, vanilla, paper, folia, purpur, forge, neoforge, pumpkin)
+./scripts/mc-manager.sh loaders
 
-# Accept Mojang's EULA in ${MC_DIR}/eula.txt (eula=true), then start:
+# Install a server (examples):
+./scripts/mc-manager.sh install fabric
+./scripts/mc-manager.sh install paper latest
+./scripts/mc-manager.sh install pumpkin latest   # Native Rust, no Java or EULA needed
+
+# Accept Mojang's EULA in ${MC_DIR}/eula.txt (eula=true) for Java servers, then start:
 ./scripts/mc-manager.sh start
 
 # Open the web dashboard (default: http://127.0.0.1:8080)
@@ -40,19 +45,21 @@ cp .env.example .env
 
 | Command | Description |
 | --- | --- |
-| `./scripts/mc-manager.sh start` | Start the Fabric server in a detached `screen` session and verify it stays up |
+| `./scripts/mc-manager.sh start` | Start the configured server in a detached `screen` session and verify it stays up |
 | `./scripts/mc-manager.sh stop` | Send `stop` and wait up to `STOP_TIMEOUT` seconds (exits `1` on timeout) |
 | `./scripts/mc-manager.sh restart` | Stop, back up (if `BACKUP_ON_RESTART=true`), and start |
 | `./scripts/mc-manager.sh status` | Show `RUNNING (<pid>.<name>)` or `STOPPED` |
-| `./scripts/mc-manager.sh stats` | Show status and CPU/memory stats for matching Java processes |
+| `./scripts/mc-manager.sh stats` | Show status and CPU/memory stats for the active server process |
 | `./scripts/mc-manager.sh console` | Attach to the live `screen` console (detach with `Ctrl+A`, then `D`) |
 | `./scripts/mc-manager.sh cmd <command...>` | Send a command to the running server console |
 | `./scripts/mc-manager.sh logs [lines]` | Show the last `N` lines of `${MC_DIR}/logs/latest.log` (default: `100`) |
 | `./scripts/mc-manager.sh backup` | Create a timestamped `.tar.gz` backup and prune to `KEEP_BACKUPS` |
 | `./scripts/mc-manager.sh backups` | List existing backup archives (newest first) |
 | `./scripts/mc-manager.sh restore <file.tar.gz>` | Restore a backup archive (server must be stopped) |
-| `./scripts/mc-manager.sh fabric-install [mc] [loader] [installer]` | Download and install a Fabric server launcher JAR |
-| `./scripts/mc-manager.sh update-jar` | Update Fabric JAR (or `JAR_DOWNLOAD_URL` if set), keeping `.bak` |
+| `./scripts/mc-manager.sh loaders` | List all supported server types / loaders (including Pumpkin) |
+| `./scripts/mc-manager.sh install <type> [mc] [loader] [installer]` | Install Fabric, Quilt, Vanilla, Paper, Folia, Purpur, Forge, NeoForge, or Pumpkin |
+| `./scripts/mc-manager.sh fabric-install [mc] [loader] [installer]` | Alias for `install fabric [mc] [loader] [installer]` |
+| `./scripts/mc-manager.sh update-jar` | Update the active loader (or `JAR_DOWNLOAD_URL` if set), keeping `.bak` |
 | `./scripts/mc-manager.sh mods list` | List enabled/disabled mods in `${MC_DIR}/mods` |
 | `./scripts/mc-manager.sh mods add <path\|url>` | Install a validated `.jar` mod from a local file or URL |
 | `./scripts/mc-manager.sh mods enable <name>` | Enable a `.jar.disabled` mod |
