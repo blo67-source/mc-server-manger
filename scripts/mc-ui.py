@@ -42,6 +42,7 @@ UI_TOKEN = os.environ.get("UI_TOKEN", "")
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._+-][A-Za-z0-9._+ -]*$")
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def is_safe_filename(name: str) -> bool:
@@ -66,13 +67,15 @@ def format_size(num_bytes: int) -> str:
 
 
 def run_manager(args: list[str], timeout: int = 120) -> tuple[int, str, str]:
+    sub_env = os.environ.copy()
+    sub_env.pop("UI_TOKEN", None)
     proc = subprocess.run(
         [str(MANAGER_SCRIPT), *args],
         capture_output=True,
         text=True,
         timeout=timeout,
         shell=False,
-        env=os.environ.copy(),
+        env=sub_env,
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -1169,6 +1172,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
         )
 
+    def _write_body(self, body: bytes) -> None:
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -1177,7 +1186,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
 
     def _send_html(self, html: str) -> None:
         body = html.encode("utf-8")
@@ -1187,7 +1196,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
+
+    def _check_same_origin(self) -> bool:
+        origin = self.headers.get("Origin", "").strip()
+        if not origin:
+            return True
+        host = self.headers.get("Host", "").strip()
+        parsed_origin = urllib.parse.urlparse(origin)
+        if parsed_origin.scheme in ("http", "https") and parsed_origin.netloc and host:
+            if parsed_origin.netloc.lower() == host.lower():
+                return True
+        self._send_json(403, {"error": "Cross-origin request rejected"})
+        return False
 
     def _check_auth(self) -> bool:
         if not UI_TOKEN:
@@ -1304,6 +1325,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if not self._check_auth():
             return
+        if not self._check_same_origin():
+            return
 
         if path in ("/api/action/start", "/api/action/stop", "/api/action/restart"):
             action = path.rsplit("/", 1)[-1]
@@ -1319,6 +1342,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cmd = str(body.get("cmd", "")).strip()
             if not cmd or len(cmd) > 500:
                 self._send_json(400, {"error": "Command must be 1-500 characters"})
+                return
+            if CONTROL_CHARS_RE.search(cmd):
+                self._send_json(400, {"error": "Command must not contain control characters or newlines"})
                 return
             code, out, err = run_manager(["cmd", cmd], timeout=15)
             combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
@@ -1349,7 +1375,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if body is None:
                 return
             name = str(body.get("name", "")).strip()
-            enable = bool(body.get("enable", True))
+            enable = body.get("enable", True)
+            if not isinstance(enable, bool):
+                self._send_json(400, {"error": "enable must be a boolean"})
+                return
             if not is_safe_filename(name):
                 self._send_json(400, {"error": "Invalid mod filename"})
                 return
@@ -1453,6 +1482,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    if not (1 <= UI_PORT <= 65535):
+        raise SystemExit(f"Invalid UI_PORT: {UI_PORT}. Must be between 1 and 65535.")
     try:
         is_loopback = ipaddress.ip_address(UI_HOST.strip("[]")).is_loopback
     except ValueError:

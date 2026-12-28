@@ -116,7 +116,7 @@ sudo systemctl status mc-server
 ### Scheduled Backups (cron)
 
 ```cron
-0 4 * * * /path/to/redesigned-octo-broccoli/scripts/mc-manager.sh backup >> /var/log/mc-backup.log 2>&1
+0 4 * * * /path/to/mc-server-manger/scripts/mc-manager.sh backup >> /var/log/mc-backup.log 2>&1
 ```
 
 ## Development

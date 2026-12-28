@@ -221,6 +221,50 @@ class TestMcUi(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("mock:fabric-install 1.21.3 0.16.10 1.0.1", json.loads(raw)["output"])
 
+    def test_post_security_and_validation_guards(self):
+        hdr = {"X-UI-Token": "secret-token", "Content-Type": "application/json"}
+
+        # Reject cross-origin POST requests
+        status, _, _ = self.req(
+            "POST",
+            "/api/cmd",
+            body=json.dumps({"cmd": "list"}).encode("utf-8"),
+            headers={**hdr, "Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+
+        # Allow same-origin POST requests
+        status, _, _ = self.req(
+            "POST",
+            "/api/cmd",
+            body=json.dumps({"cmd": "list"}).encode("utf-8"),
+            headers={**hdr, "Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(status, 200)
+
+        # Reject control characters in /api/cmd
+        status, _, _ = self.req(
+            "POST",
+            "/api/cmd",
+            body=json.dumps({"cmd": "say hi\nstop"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 400)
+
+        # Reject non-boolean enable in /api/mods/toggle
+        status, _, _ = self.req(
+            "POST",
+            "/api/mods/toggle",
+            body=json.dumps({"name": "lithium.jar", "enable": "false"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 400)
+
+        # Reject invalid UI_PORT
+        with mock.patch.object(self.ui, "UI_PORT", 70000):
+            with self.assertRaises(SystemExit):
+                self.ui.main()
+
 
 if __name__ == "__main__":
     unittest.main()

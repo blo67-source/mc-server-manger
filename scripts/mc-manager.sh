@@ -296,6 +296,9 @@ send_cmd() {
     require_cmd screen
     [[ "$#" -gt 0 ]] || die "Usage: $0 cmd <server command...>"
     local cmd="$*"
+    if [[ "${cmd}" =~ [[:cntrl:]] ]]; then
+        die "Server command must not contain control characters or newlines."
+    fi
     send_screen_cmd "${cmd}" || exit 1
     echo "Sent command to '${SCREEN_NAME}': ${cmd}"
 }
@@ -334,17 +337,40 @@ backup_server() {
 
     mkdir -p -- "${BACKUP_DIR}"
     local file tmp_file tar_status=0 save_paused=0
+    local mc_abs backup_abs
+    local -a tar_args=()
+    mc_abs="$(readlink -f -- "${MC_DIR}")"
+    backup_abs="$(readlink -f -- "${BACKUP_DIR}")"
+    if [[ "${backup_abs}" == "${mc_abs}/"* ]]; then
+        local rel_backup="${backup_abs#"${mc_abs}/"}"
+        tar_args+=("--exclude=./${rel_backup}" "--exclude=${rel_backup}")
+    fi
+
     file="mc_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
     tmp_file="${BACKUP_DIR}/.${file}.tmp"
+
+    _backup_tmp="${tmp_file}"
+    _backup_save_paused=0
+    cleanup_backup() {
+        if [[ "${_backup_save_paused:-0}" -eq 1 ]]; then
+            send_screen_cmd "save-on" || true
+            _backup_save_paused=0
+        fi
+        if [[ -n "${_backup_tmp:-}" && -f "${_backup_tmp}" ]]; then
+            rm -f -- "${_backup_tmp}"
+        fi
+    }
+    trap cleanup_backup EXIT INT TERM
 
     if command -v screen >/dev/null 2>&1 && is_running; then
         if send_screen_cmd "save-off" && send_screen_cmd "save-all flush"; then
             save_paused=1
+            _backup_save_paused=1
             sleep 2
         fi
     fi
 
-    if tar -czf "${tmp_file}" -C "${MC_DIR}" .; then
+    if tar -czf "${tmp_file}" "${tar_args[@]}" -C "${MC_DIR}" .; then
         tar_status=0
     else
         tar_status=$?
@@ -352,6 +378,7 @@ backup_server() {
 
     if [[ "${save_paused}" -eq 1 ]]; then
         send_screen_cmd "save-on" || true
+        _backup_save_paused=0
     fi
 
     # GNU tar exits 1 when files change during a live read; 2+ is a fatal error.
@@ -359,10 +386,14 @@ backup_server() {
         echo "Warning: some files changed while backing up the running server." >&2
     elif [[ "${tar_status}" -ne 0 ]]; then
         rm -f -- "${tmp_file}"
+        _backup_tmp=""
+        trap - EXIT INT TERM
         die "Backup failed (tar exit code ${tar_status})."
     fi
 
     mv -f -- "${tmp_file}" "${BACKUP_DIR}/${file}"
+    _backup_tmp=""
+    trap - EXIT INT TERM
     prune_backups
 
     echo "Backup created: ${BACKUP_DIR}/${file}"
@@ -565,7 +596,9 @@ mods_cmd() {
             local dest_name tmp_mod
             if [[ "${source}" =~ ^https?:// ]]; then
                 require_cmd curl
-                dest_name="$(basename -- "${source%%\?*}")"
+                local clean_url="${source%%#*}"
+                clean_url="${clean_url%%\?*}"
+                dest_name="$(basename -- "${clean_url}")"
                 validate_basename "mod filename" "${dest_name}"
                 [[ "${dest_name}" == *.jar ]] || die "URL must point to a .jar file."
                 [[ ! -e "${mods_dir}/${dest_name}" ]] || die "Mod already exists: ${dest_name} (remove it first to replace it)."
@@ -605,6 +638,7 @@ mods_cmd() {
             fi
             [[ -f "${mods_dir}/${target}" ]] || die "Disabled mod not found: ${target}"
             local enabled="${target%.disabled}"
+            [[ ! -e "${mods_dir}/${enabled}" ]] || die "Enabled mod already exists: ${enabled}"
             mv -- "${mods_dir}/${target}" "${mods_dir}/${enabled}"
             echo "Enabled mod: ${enabled}"
             ;;
@@ -614,6 +648,7 @@ mods_cmd() {
             local target="${name}"
             [[ "${target}" == *.jar ]] || target="${target}.jar"
             [[ -f "${mods_dir}/${target}" ]] || die "Enabled mod not found: ${target}"
+            [[ ! -e "${mods_dir}/${target}.disabled" ]] || die "Disabled mod already exists: ${target}.disabled"
             mv -- "${mods_dir}/${target}" "${mods_dir}/${target}.disabled"
             echo "Disabled mod: ${target}.disabled"
             ;;
