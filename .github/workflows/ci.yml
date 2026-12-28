@@ -14,14 +14,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check executable bit and syntax
+      - name: Check executable bits and syntax
         run: |
           test -x scripts/mc-manager.sh
+          test -x scripts/mc-ui.py
           bash -n scripts/mc-manager.sh
           bash -n tests/test_mc_manager.sh
+          python3 -m py_compile scripts/mc-ui.py
 
       - name: Run ShellCheck
         run: shellcheck -S warning scripts/mc-manager.sh tests/test_mc_manager.sh
 
       - name: Run unit tests
-        run: bash tests/test_mc_manager.sh
+        run: |
+          bash tests/test_mc_manager.sh
+          python3 -m unittest tests/test_mc_ui.py -v

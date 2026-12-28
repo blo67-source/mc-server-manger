@@ -47,7 +47,7 @@ reset_state() {
     : > "${TMP_ROOT}/state/screen_calls"
     : > "${TMP_ROOT}/state/curl_payload"
     : > "${TMP_ROOT}/state/ps_args"
-    touch "${TMP_ROOT}/server/server.jar"
+    touch "${TMP_ROOT}/server/fabric-server-launch.jar"
 }
 
 # --- Mock binaries ---
@@ -106,10 +106,12 @@ cat > "${FAKE_BIN}/curl" <<'EOF'
 set -euo pipefail
 out=""
 data=""
+url=""
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         -d) data="$2"; shift 2 ;;
         -o) out="$2"; shift 2 ;;
+        http://*|https://*) url="$1"; shift ;;
         *) shift ;;
     esac
 done
@@ -117,6 +119,7 @@ if [[ -n "${data}" ]]; then
     printf '%s' "${data}" > "${MOCK_STATE_DIR}/curl_payload"
 fi
 if [[ -n "${out}" ]]; then
+    printf '%s\n' "${url}" >> "${MOCK_STATE_DIR}/curl_urls"
     if [[ "${MOCK_CURL_FAIL:-0}" == "1" ]]; then
         printf 'partial' > "${out}"
         exit 22
@@ -126,6 +129,21 @@ if [[ -n "${out}" ]]; then
     else
         printf 'dummy-jar-contents' > "${out}"
     fi
+elif [[ -z "${data}" && -n "${url}" ]]; then
+    case "${url}" in
+        */v2/versions/game)
+            printf '[{"version":"1.21.4-rc1","stable":false},{"version":"1.21.3","stable":true}]\n'
+            ;;
+        */v2/versions/loader)
+            printf '[{"version":"0.16.10","stable":true}]\n'
+            ;;
+        */v2/versions/installer)
+            printf '[{"version":"1.0.1","stable":true}]\n'
+            ;;
+        *)
+            exit 22
+            ;;
+    esac
 fi
 exit 0
 EOF
@@ -275,8 +293,8 @@ reset_state
 printf '\t12345.mc-server\t(Detached)\n' > "${MOCK_STATE_DIR}/screen_list"
 MOCK_CURL_FILE="${new_jar}" JAR_DOWNLOAD_URL="https://example.invalid/server.jar" JAR_SHA256="${good_sha}" \
     run_mc update-jar >/dev/null
-assert_eq "$(cat "${TMP_ROOT}/server/server.jar")" "new-jar-binary" "update-jar installs verified JAR"
-if [[ -f "${TMP_ROOT}/server/server.jar.bak" ]]; then
+assert_eq "$(cat "${TMP_ROOT}/server/fabric-server-launch.jar")" "new-jar-binary" "update-jar installs verified JAR"
+if [[ -f "${TMP_ROOT}/server/fabric-server-launch.jar.bak" ]]; then
     pass "update-jar keeps .bak of previous JAR"
 else
     fail "update-jar keeps .bak of previous JAR"
@@ -298,6 +316,75 @@ reset_state
 printf 'line1\nline2\nline3\n' > "${TMP_ROOT}/server/logs/latest.log"
 logs_out="$(run_mc logs 2)"
 assert_eq "${logs_out}" $'line2\nline3' "logs prints requested tail lines"
+
+# 11. fabric-install resolves latest stable versions and prepares mods/ + eula.txt
+reset_state
+rm -f "${TMP_ROOT}/server/fabric-server-launch.jar"
+SERVER_JAR=fabric-server-launch.jar FABRIC_META_URL="https://meta.example.invalid" \
+    run_mc fabric-install >/dev/null
+assert_contains "$(cat "${MOCK_STATE_DIR}/curl_urls")" \
+    "https://meta.example.invalid/v2/versions/loader/1.21.3/0.16.10/1.0.1/server/jar" \
+    "fabric-install resolves latest stable Fabric URL"
+if [[ -f "${TMP_ROOT}/server/fabric-server-launch.jar" && -d "${TMP_ROOT}/server/mods" ]]; then
+    pass "fabric-install installs JAR and creates mods/"
+else
+    fail "fabric-install installs JAR and creates mods/"
+fi
+assert_eq "$(cat "${TMP_ROOT}/server/eula.txt")" "eula=false" "fabric-install creates eula=false starter"
+
+# 12. update-jar defaults to Fabric Meta API when JAR_DOWNLOAD_URL is empty
+reset_state
+: > "${MOCK_STATE_DIR}/curl_urls"
+touch "${TMP_ROOT}/server/fabric-server-launch.jar"
+SERVER_JAR=fabric-server-launch.jar FABRIC_META_URL="https://meta.example.invalid" \
+    run_mc update-jar >/dev/null
+assert_contains "$(cat "${MOCK_STATE_DIR}/curl_urls")" \
+    "/v2/versions/loader/1.21.3/0.16.10/1.0.1/server/jar" \
+    "update-jar defaults to Fabric Meta API"
+
+# 13. mods add/list/disable/enable/remove and path traversal protection
+reset_state
+mod_src="${TMP_ROOT}/sodium.jar"
+printf 'fake-mod' > "${mod_src}"
+run_mc mods add "${mod_src}" >/dev/null
+assert_contains "$(run_mc mods list)" "enabled" "mods list shows enabled mod"
+run_mc mods disable sodium.jar >/dev/null
+assert_contains "$(run_mc mods list)" "sodium.jar.disabled" "mods disable renames to .disabled"
+run_mc mods enable sodium.jar.disabled >/dev/null
+assert_contains "$(run_mc mods list)" "sodium.jar" "mods enable renames back to .jar"
+if run_mc mods remove "../server.jar" >/dev/null 2>&1; then
+    fail "mods remove rejects path traversal"
+else
+    pass "mods remove rejects path traversal"
+fi
+run_mc mods remove sodium.jar >/dev/null
+if [[ -f "${TMP_ROOT}/server/mods/sodium.jar" ]]; then
+    fail "mods remove deletes mod"
+else
+    pass "mods remove deletes mod"
+fi
+
+# 14. backups list and restore safety
+reset_state
+echo "original" > "${TMP_ROOT}/server/world.txt"
+run_mc backup >/dev/null
+bname="$(run_mc backups | awk 'NR==1 {print $1}')"
+assert_contains "${bname}" "mc_backup_" "backups lists archive"
+echo "modified" > "${TMP_ROOT}/server/world.txt"
+printf '\t12345.mc-server\t(Detached)\n' > "${MOCK_STATE_DIR}/screen_list"
+if run_mc restore "${bname}" >/dev/null 2>&1; then
+    fail "restore refuses while server is running"
+else
+    pass "restore refuses while server is running"
+fi
+rm -f "${MOCK_STATE_DIR}/screen_list"
+if run_mc restore "../outside.tar.gz" >/dev/null 2>&1; then
+    fail "restore rejects path traversal"
+else
+    pass "restore rejects path traversal"
+fi
+run_mc restore "${bname}" >/dev/null
+assert_eq "$(cat "${TMP_ROOT}/server/world.txt")" "original" "restore extracts archive cleanly"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Unit tests for the zero-dependency Fabric MC Manager Web UI."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+UI_PATH = REPO_ROOT / "scripts" / "mc-ui.py"
+
+
+def load_ui_module():
+    spec = importlib.util.spec_from_file_location("mc_ui", UI_PATH)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_valid_jar_bytes() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("fabric.mod.json", '{"id":"example","version":"1.0.0"}')
+    return buf.getvalue()
+
+
+class MockMetaHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def do_GET(self):  # noqa: N802
+        data = {
+            "/v2/versions/game": [
+                {"version": "1.21.4-rc1", "stable": False},
+                {"version": "1.21.3", "stable": True},
+            ],
+            "/v2/versions/loader": [{"version": "0.16.10", "stable": True}],
+            "/v2/versions/installer": [{"version": "1.0.1", "stable": True}],
+        }
+        if self.path not in data:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps(data[self.path]).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestMcUi(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.mc_dir = self.root / "server"
+        self.mods_dir = self.mc_dir / "mods"
+        self.backup_dir = self.root / "backups"
+        self.mods_dir.mkdir(parents=True)
+        self.backup_dir.mkdir(parents=True)
+        (self.mc_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+        (self.mods_dir / "lithium.jar").write_bytes(make_valid_jar_bytes())
+        (self.mods_dir / "old.jar.disabled").write_bytes(make_valid_jar_bytes())
+        (self.backup_dir / "mc_backup_20261228_120000.tar.gz").write_bytes(b"tar-bytes")
+
+        self.mock_manager = self.root / "mock-manager.sh"
+        self.mock_manager.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == \"stats\" ]]; then\n"
+            "  echo 'Status: RUNNING (1234.mc-server)'\n"
+            "  echo '  PID  PPID %CPU %MEM   RSS     ELAPSED CMD'\n"
+            "  echo ' 1234     1 12.5 25.0 2097152 01:23:45 java -jar fabric-server-launch.jar nogui'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo \"mock:$*\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(self.mock_manager, 0o755)
+
+        self.env_patch = mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
+        self.env_patch.start()
+        self.meta_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockMetaHandler)
+        self.meta_port = self.meta_server.server_address[1]
+        self.meta_thread = threading.Thread(target=self.meta_server.serve_forever, daemon=True)
+        self.meta_thread.start()
+
+        self.ui = load_ui_module()
+        self.ui.MANAGER_SCRIPT = self.mock_manager
+        self.ui.MC_DIR = self.mc_dir
+        self.ui.BACKUP_DIR = self.backup_dir
+        self.ui.UI_TOKEN = "secret-token"
+        self.ui.FABRIC_META_URL = f"http://127.0.0.1:{self.meta_port}"
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.ui.Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.meta_server.shutdown()
+        self.meta_server.server_close()
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def req(self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), raw
+        finally:
+            conn.close()
+
+    def test_index_serves_html_with_security_headers(self):
+        status, headers, raw = self.req("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Fabric MC Manager", raw)
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        self.assertIn("Content-Security-Policy", headers)
+
+    def test_token_auth_required_on_api(self):
+        status, _, _ = self.req("GET", "/api/status")
+        self.assertEqual(status, 401)
+        status, _, _ = self.req("GET", "/api/status", headers={"X-UI-Token": "wrong"})
+        self.assertEqual(status, 401)
+        status, _, raw = self.req("GET", "/api/status", headers={"X-UI-Token": "secret-token"})
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["running"])
+        self.assertEqual(data["process"]["cpu"], "12.5")
+        self.assertEqual(data["enabledMods"], 1)
+        self.assertEqual(data["totalMods"], 2)
+        self.assertEqual(data["backupCount"], 1)
+        self.assertEqual(data["eula"], "accepted")
+        self.assertNotIn("secret-token", raw.decode("utf-8"))
+
+    def test_mods_and_backups_listing(self):
+        hdr = {"X-UI-Token": "secret-token"}
+        status, _, raw = self.req("GET", "/api/mods", headers=hdr)
+        self.assertEqual(status, 200)
+        names = [m["name"] for m in json.loads(raw)["mods"]]
+        self.assertEqual(names, ["lithium.jar", "old.jar.disabled"])
+
+        status, _, raw = self.req("GET", "/api/backups", headers=hdr)
+        self.assertEqual(status, 200)
+        backups = json.loads(raw)["backups"]
+        self.assertEqual(backups[0]["name"], "mc_backup_20261228_120000.tar.gz")
+
+    def test_mod_upload_validation(self):
+        hdr = {"X-UI-Token": "secret-token", "Content-Type": "application/octet-stream"}
+
+        # Reject path traversal
+        status, _, _ = self.req(
+            "POST", "/api/mods/upload", body=make_valid_jar_bytes(), headers={**hdr, "X-Filename": "../evil.jar"}
+        )
+        self.assertEqual(status, 400)
+
+        # Reject invalid ZIP
+        status, _, _ = self.req(
+            "POST", "/api/mods/upload", body=b"not-a-zip", headers={**hdr, "X-Filename": "bad.jar"}
+        )
+        self.assertEqual(status, 400)
+
+        # Accept valid JAR
+        status, _, _ = self.req(
+            "POST", "/api/mods/upload", body=make_valid_jar_bytes(), headers={**hdr, "X-Filename": "sodium.jar"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue((self.mods_dir / "sodium.jar").is_file())
+
+    def test_fabric_versions_and_install_validation(self):
+        hdr = {"X-UI-Token": "secret-token"}
+        status, _, raw = self.req("GET", "/api/fabric/versions", headers=hdr)
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        self.assertEqual(data["game"][0]["version"], "1.21.3")
+        self.assertEqual(data["loader"][0]["version"], "0.16.10")
+        self.assertEqual(data["installer"][0]["version"], "1.0.1")
+
+        # Reject invalid version string
+        status, _, _ = self.req(
+            "POST",
+            "/api/fabric/install",
+            body=json.dumps({"mc": "1.21; rm -rf /", "loader": "latest", "installer": "latest"}).encode("utf-8"),
+            headers={**hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+
+        # Accept valid version string
+        status, _, raw = self.req(
+            "POST",
+            "/api/fabric/install",
+            body=json.dumps({"mc": "1.21.3", "loader": "0.16.10", "installer": "1.0.1"}).encode("utf-8"),
+            headers={**hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:fabric-install 1.21.3 0.16.10 1.0.1", json.loads(raw)["output"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -34,8 +34,10 @@ load_config() {
 
         case "${key}" in
             MC_DIR|BACKUP_DIR|SERVER_JAR|MIN_RAM|MAX_RAM|EXTRA_JVM_FLAGS|\
+            MC_VERSION|FABRIC_LOADER_VERSION|FABRIC_INSTALLER_VERSION|FABRIC_META_URL|\
             SCREEN_NAME|KEEP_BACKUPS|STOP_TIMEOUT|START_WAIT|BACKUP_ON_RESTART|\
-            WEBHOOK_URL|JAR_DOWNLOAD_URL|JAR_SHA256|SYSTEMD_SERVICE_NAME|RUN_AS_USER)
+            WEBHOOK_URL|JAR_DOWNLOAD_URL|JAR_SHA256|SYSTEMD_SERVICE_NAME|RUN_AS_USER|\
+            UI_HOST|UI_PORT|UI_TOKEN)
                 ;;
             *)
                 continue
@@ -64,10 +66,14 @@ load_config
 
 MC_DIR="${MC_DIR:-/opt/minecraft/server}"
 BACKUP_DIR="${BACKUP_DIR:-/opt/minecraft/backups}"
-SERVER_JAR="${SERVER_JAR:-server.jar}"
+SERVER_JAR="${SERVER_JAR:-fabric-server-launch.jar}"
 MIN_RAM="${MIN_RAM:-2G}"
 MAX_RAM="${MAX_RAM:-4G}"
 EXTRA_JVM_FLAGS="${EXTRA_JVM_FLAGS:-}"
+MC_VERSION="${MC_VERSION:-latest}"
+FABRIC_LOADER_VERSION="${FABRIC_LOADER_VERSION:-latest}"
+FABRIC_INSTALLER_VERSION="${FABRIC_INSTALLER_VERSION:-latest}"
+FABRIC_META_URL="${FABRIC_META_URL:-https://meta.fabricmc.net}"
 SCREEN_NAME="${SCREEN_NAME:-mc-server}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-7}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-30}"
@@ -78,6 +84,9 @@ JAR_DOWNLOAD_URL="${JAR_DOWNLOAD_URL:-}"
 JAR_SHA256="${JAR_SHA256:-}"
 SYSTEMD_SERVICE_NAME="${SYSTEMD_SERVICE_NAME:-mc-server}"
 RUN_AS_USER="${RUN_AS_USER:-$(id -un)}"
+UI_HOST="${UI_HOST:-127.0.0.1}"
+UI_PORT="${UI_PORT:-8080}"
+UI_TOKEN="${UI_TOKEN:-}"
 
 JVM_FLAGS=(
     "-Xms${MIN_RAM}"
@@ -109,6 +118,14 @@ require_uint() {
     local val="$2"
     if [[ ! "${val}" =~ ^[0-9]+$ ]]; then
         die "${name} must be a non-negative integer (got '${val}')."
+    fi
+}
+
+validate_basename() {
+    local label="$1"
+    local name="$2"
+    if [[ -z "${name}" || "${name}" == "." || "${name}" == ".." || "${name}" == */* || "${name}" == *\\* || "${name}" == -* ]]; then
+        die "Invalid ${label}: '${name}'."
     fi
 }
 
@@ -352,24 +369,102 @@ backup_server() {
     notify "[Minecraft] Backup created: ${file}"
 }
 
-TMP_JAR=""
-cleanup_tmp_jar() {
-    if [[ -n "${TMP_JAR}" && -f "${TMP_JAR}" ]]; then
-        rm -f -- "${TMP_JAR}"
-    fi
+list_backups() {
+    require_cmd find
+    require_cmd sort
+    [[ -d "${BACKUP_DIR}" ]] || return 0
+    local entry path size
+    while IFS= read -r -d '' entry; do
+        path="${entry#* }"
+        size="$(du -h -- "${path}" | awk '{print $1}')"
+        printf '%s\t%s\n' "$(basename -- "${path}")" "${size}"
+    done < <(find "${BACKUP_DIR}" -maxdepth 1 -type f -name 'mc_backup_*.tar.gz' -printf '%T@ %p\0' | sort -z -rn)
 }
 
-update_jar() {
-    require_cmd curl
-    [[ -n "${JAR_DOWNLOAD_URL}" ]] || die "JAR_DOWNLOAD_URL is not set."
-    [[ "${JAR_DOWNLOAD_URL}" =~ ^https?:// ]] || die "JAR_DOWNLOAD_URL must start with http:// or https://."
-    [[ -d "${MC_DIR}" ]] || die "Server directory not found: ${MC_DIR}"
+restore_backup() {
+    require_cmd tar
+    local archive="${1:-}"
+    [[ -n "${archive}" ]] || die "Usage: $0 restore <backup-filename.tar.gz>"
+    validate_basename "backup filename" "${archive}"
+    [[ "${archive}" == *.tar.gz ]] || die "Backup filename must end with .tar.gz."
 
+    local full_path="${BACKUP_DIR}/${archive}"
+    [[ -f "${full_path}" ]] || die "Backup not found: ${full_path}"
+
+    if command -v screen >/dev/null 2>&1 && is_running; then
+        die "Stop the server before restoring a backup."
+    fi
+
+    mkdir -p -- "${MC_DIR}"
+    tar -xzf "${full_path}" -C "${MC_DIR}"
+    echo "Restored backup: ${archive} -> ${MC_DIR}"
+    notify "[Minecraft] Restored backup: ${archive}"
+}
+
+resolve_fabric_latest() {
+    local endpoint="$1"
+    require_cmd curl
+    require_cmd python3
+    local url="${FABRIC_META_URL%/}${endpoint}"
+    curl -fsSL --connect-timeout 10 --max-time 20 "${url}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin)
+for item in items:
+    if item.get("stable"):
+        print(item["version"])
+        raise SystemExit(0)
+if items:
+    print(items[0]["version"])
+    raise SystemExit(0)
+raise SystemExit("No versions returned from Fabric Meta API.")
+'
+}
+
+resolve_fabric_versions() {
+    local mc_ver="${1:-${MC_VERSION}}"
+    local loader_ver="${2:-${FABRIC_LOADER_VERSION}}"
+    local installer_ver="${3:-${FABRIC_INSTALLER_VERSION}}"
+
+    if [[ "${mc_ver}" == "latest" ]]; then
+        mc_ver="$(resolve_fabric_latest "/v2/versions/game")"
+    fi
+    if [[ "${loader_ver}" == "latest" ]]; then
+        loader_ver="$(resolve_fabric_latest "/v2/versions/loader")"
+    fi
+    if [[ "${installer_ver}" == "latest" ]]; then
+        installer_ver="$(resolve_fabric_latest "/v2/versions/installer")"
+    fi
+
+    for pair in "MC_VERSION:${mc_ver}" "FABRIC_LOADER_VERSION:${loader_ver}" "FABRIC_INSTALLER_VERSION:${installer_ver}"; do
+        local label="${pair%%:*}"
+        local val="${pair#*:}"
+        if [[ ! "${val}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            die "Invalid ${label}: '${val}'."
+        fi
+    done
+
+    printf '%s %s %s\n' "${mc_ver}" "${loader_ver}" "${installer_ver}"
+}
+
+fabric_jar_url() {
+    local mc_ver="$1" loader_ver="$2" installer_ver="$3"
+    printf '%s/v2/versions/loader/%s/%s/%s/server/jar\n' \
+        "${FABRIC_META_URL%/}" "${mc_ver}" "${loader_ver}" "${installer_ver}"
+}
+
+install_jar_from_url() {
+    local url="$1"
+    local require_existing_backup="${2:-1}"
+    require_cmd curl
+    [[ -n "${url}" ]] || die "Download URL is empty."
+    [[ "${url}" =~ ^https?:// ]] || die "Download URL must start with http:// or https://."
+
+    mkdir -p -- "${MC_DIR}" "${MC_DIR}/mods"
     TMP_JAR="$(mktemp "${MC_DIR}/.update-${SERVER_JAR}.XXXXXX")"
     trap cleanup_tmp_jar EXIT
 
-    echo "Downloading ${JAR_DOWNLOAD_URL}..."
-    curl -fsSL --connect-timeout 10 "${JAR_DOWNLOAD_URL}" -o "${TMP_JAR}"
+    echo "Downloading ${url}..."
+    curl -fsSL --connect-timeout 10 "${url}" -o "${TMP_JAR}"
     [[ -s "${TMP_JAR}" ]] || die "Downloaded JAR is empty."
 
     if [[ -n "${JAR_SHA256}" ]]; then
@@ -391,7 +486,9 @@ update_jar() {
         stop_server || die "Aborting update because the server failed to stop cleanly."
     fi
 
-    backup_server
+    if [[ "${require_existing_backup}" -eq 1 || -f "${MC_DIR}/${SERVER_JAR}" ]]; then
+        backup_server
+    fi
 
     if [[ -f "${MC_DIR}/${SERVER_JAR}" ]]; then
         cp -p -- "${MC_DIR}/${SERVER_JAR}" "${MC_DIR}/${SERVER_JAR}.bak"
@@ -400,12 +497,161 @@ update_jar() {
     TMP_JAR=""
     trap - EXIT
 
-    echo "JAR updated: ${MC_DIR}/${SERVER_JAR}"
-    notify "[Minecraft] JAR '${SERVER_JAR}' updated."
+    if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
+        printf 'eula=false\n' > "${MC_DIR}/eula.txt"
+        echo "Created ${MC_DIR}/eula.txt (set eula=true to accept Mojang's EULA before starting)."
+    fi
+
+    echo "JAR installed: ${MC_DIR}/${SERVER_JAR}"
+    notify "[Minecraft] Fabric JAR '${SERVER_JAR}' updated."
 
     if [[ "${was_running}" -eq 1 ]]; then
         start_server
     fi
+}
+
+fabric_install() {
+    local versions mc_ver loader_ver installer_ver url
+    versions="$(resolve_fabric_versions "${1:-${MC_VERSION}}" "${2:-${FABRIC_LOADER_VERSION}}" "${3:-${FABRIC_INSTALLER_VERSION}}")"
+    read -r mc_ver loader_ver installer_ver <<< "${versions}"
+    url="$(fabric_jar_url "${mc_ver}" "${loader_ver}" "${installer_ver}")"
+    echo "Installing Fabric server (Minecraft ${mc_ver}, Loader ${loader_ver}, Installer ${installer_ver})..."
+    install_jar_from_url "${url}" 0
+}
+
+mods_cmd() {
+    local action="${1:-list}"
+    shift || true
+    local mods_dir="${MC_DIR}/mods"
+
+    case "${action}" in
+        list)
+            [[ -d "${mods_dir}" ]] || return 0
+            local f base status size
+            while IFS= read -r -d '' f; do
+                base="$(basename -- "${f}")"
+                size="$(du -h -- "${f}" | awk '{print $1}')"
+                if [[ "${base}" == *.jar.disabled ]]; then
+                    status="disabled"
+                else
+                    status="enabled"
+                fi
+                printf '%-10s %-8s %s\n' "${status}" "${size}" "${base}"
+            done < <(find "${mods_dir}" -maxdepth 1 -type f \( -name '*.jar' -o -name '*.jar.disabled' \) -print0 | sort -z)
+            ;;
+        add)
+            local source="${1:-}"
+            [[ -n "${source}" ]] || die "Usage: $0 mods add <local-file.jar|https://...>"
+            mkdir -p -- "${mods_dir}"
+            local dest_name tmp_mod
+            if [[ "${source}" =~ ^https?:// ]]; then
+                require_cmd curl
+                dest_name="$(basename -- "${source%%\?*}")"
+                validate_basename "mod filename" "${dest_name}"
+                [[ "${dest_name}" == *.jar ]] || die "URL must point to a .jar file."
+                tmp_mod="$(mktemp "${mods_dir}/.mod-XXXXXX.jar")"
+                if ! curl -fsSL --connect-timeout 10 "${source}" -o "${tmp_mod}"; then
+                    rm -f -- "${tmp_mod}"
+                    die "Failed to download mod from ${source}."
+                fi
+            else
+                [[ -f "${source}" ]] || die "Mod file not found: ${source}"
+                dest_name="$(basename -- "${source}")"
+                validate_basename "mod filename" "${dest_name}"
+                [[ "${dest_name}" == *.jar ]] || die "Mod file must end with .jar."
+                tmp_mod="$(mktemp "${mods_dir}/.mod-XXXXXX.jar")"
+                cp -- "${source}" "${tmp_mod}"
+            fi
+            if command -v unzip >/dev/null 2>&1 && ! unzip -tq "${tmp_mod}" >/dev/null 2>&1; then
+                rm -f -- "${tmp_mod}"
+                die "File is not a valid JAR/ZIP archive."
+            fi
+            mv -f -- "${tmp_mod}" "${mods_dir}/${dest_name}"
+            echo "Installed mod: ${mods_dir}/${dest_name}"
+            ;;
+        enable)
+            local name="${1:-}"
+            validate_basename "mod filename" "${name}"
+            local target="${name}"
+            if [[ "${target}" == *.jar ]]; then
+                target="${target}.disabled"
+            elif [[ "${target}" != *.jar.disabled ]]; then
+                target="${target}.jar.disabled"
+            fi
+            [[ -f "${mods_dir}/${target}" ]] || die "Disabled mod not found: ${target}"
+            local enabled="${target%.disabled}"
+            mv -- "${mods_dir}/${target}" "${mods_dir}/${enabled}"
+            echo "Enabled mod: ${enabled}"
+            ;;
+        disable)
+            local name="${1:-}"
+            validate_basename "mod filename" "${name}"
+            local target="${name}"
+            [[ "${target}" == *.jar ]] || target="${target}.jar"
+            [[ -f "${mods_dir}/${target}" ]] || die "Enabled mod not found: ${target}"
+            mv -- "${mods_dir}/${target}" "${mods_dir}/${target}.disabled"
+            echo "Disabled mod: ${target}.disabled"
+            ;;
+        remove|rm)
+            local name="${1:-}"
+            validate_basename "mod filename" "${name}"
+            [[ "${name}" == *.jar || "${name}" == *.jar.disabled ]] || die "Specify full mod filename (.jar or .jar.disabled)."
+            [[ -f "${mods_dir}/${name}" ]] || die "Mod not found: ${name}"
+            rm -f -- "${mods_dir}/${name}"
+            echo "Removed mod: ${name}"
+            ;;
+        *)
+            die "Usage: $0 mods {list|add <path|url>|enable <name>|disable <name>|remove <name>}"
+            ;;
+    esac
+}
+
+TMP_JAR=""
+cleanup_tmp_jar() {
+    if [[ -n "${TMP_JAR}" && -f "${TMP_JAR}" ]]; then
+        rm -f -- "${TMP_JAR}"
+    fi
+}
+
+update_jar() {
+    local url="${JAR_DOWNLOAD_URL}"
+    if [[ -z "${url}" ]]; then
+        local versions mc_ver loader_ver installer_ver
+        versions="$(resolve_fabric_versions "${MC_VERSION}" "${FABRIC_LOADER_VERSION}" "${FABRIC_INSTALLER_VERSION}")"
+        read -r mc_ver loader_ver installer_ver <<< "${versions}"
+        url="$(fabric_jar_url "${mc_ver}" "${loader_ver}" "${installer_ver}")"
+        echo "Updating Fabric server (Minecraft ${mc_ver}, Loader ${loader_ver}, Installer ${installer_ver})..."
+    fi
+    install_jar_from_url "${url}" 1
+}
+
+launch_ui() {
+    require_cmd python3
+    local ui_script="${SCRIPT_DIR}/mc-ui.py"
+    [[ -f "${ui_script}" ]] || die "UI script not found: ${ui_script}"
+    exec env \
+        MC_MANAGER_SCRIPT="${SCRIPT_DIR}/$(basename -- "$0")" \
+        MC_DIR="${MC_DIR}" \
+        BACKUP_DIR="${BACKUP_DIR}" \
+        SERVER_JAR="${SERVER_JAR}" \
+        MIN_RAM="${MIN_RAM}" \
+        MAX_RAM="${MAX_RAM}" \
+        EXTRA_JVM_FLAGS="${EXTRA_JVM_FLAGS}" \
+        MC_VERSION="${MC_VERSION}" \
+        FABRIC_LOADER_VERSION="${FABRIC_LOADER_VERSION}" \
+        FABRIC_INSTALLER_VERSION="${FABRIC_INSTALLER_VERSION}" \
+        FABRIC_META_URL="${FABRIC_META_URL}" \
+        SCREEN_NAME="${SCREEN_NAME}" \
+        KEEP_BACKUPS="${KEEP_BACKUPS}" \
+        STOP_TIMEOUT="${STOP_TIMEOUT}" \
+        START_WAIT="${START_WAIT}" \
+        BACKUP_ON_RESTART="${BACKUP_ON_RESTART}" \
+        WEBHOOK_URL="${WEBHOOK_URL}" \
+        JAR_SHA256="${JAR_SHA256}" \
+        UI_HOST="${UI_HOST}" \
+        UI_PORT="${UI_PORT}" \
+        UI_TOKEN="${UI_TOKEN}" \
+        python3 "${ui_script}"
 }
 
 run_priv() {
@@ -470,24 +716,31 @@ print_help() {
 Usage: $(basename -- "$0") <command> [args]
 
 Commands:
-  start             Start the Minecraft server in a detached screen session
-  stop              Gracefully stop the server (fails if STOP_TIMEOUT is exceeded)
-  restart           Stop, optionally back up (BACKUP_ON_RESTART=true), and start
-  status            Show whether the server screen session is running
-  stats             Show status and Java process resource usage
-  console           Attach to the live server screen console (Ctrl+A, D to detach)
-  cmd <command...>  Send a console command to the running server
-  logs [lines]      Print the last N lines of logs/latest.log (default: 100)
-  backup            Create a timestamped .tar.gz backup and prune old archives
-  update-jar        Download, verify, stop, back up, replace JAR, and restart if running
-  install-service   Install and enable a systemd unit for this manager
-  help              Show this help message
+  start                                    Start the Fabric server in a detached screen session
+  stop                                     Gracefully stop the server (fails if STOP_TIMEOUT is exceeded)
+  restart                                  Stop, optionally back up (BACKUP_ON_RESTART=true), and start
+  status                                   Show whether the server screen session is running
+  stats                                    Show status and Java process resource usage
+  console                                  Attach to the live server screen console (Ctrl+A, D to detach)
+  cmd <command...>                         Send a console command to the running server
+  logs [lines]                             Print the last N lines of logs/latest.log (default: 100)
+  backup                                   Create a timestamped .tar.gz backup and prune old archives
+  backups                                  List existing backup archives (newest first)
+  restore <backup.tar.gz>                  Restore a backup archive (server must be stopped)
+  fabric-install [mc] [loader] [installer] Download and install a Fabric server launcher JAR
+  update-jar                               Update Fabric JAR (or JAR_DOWNLOAD_URL if set), keeping .bak
+  mods <list|add|enable|disable|remove>    Manage Fabric mods in \${MC_DIR}/mods
+  ui                                       Launch the local web dashboard (UI_HOST:UI_PORT)
+  install-service                          Install and enable a systemd unit for this manager
+  help                                     Show this help message
 
 Configuration:
   Set variables in the environment or in .env (or pass CONFIG_FILE=/path/to/file).
   Key variables: MC_DIR, BACKUP_DIR, SERVER_JAR, MIN_RAM, MAX_RAM, EXTRA_JVM_FLAGS,
+                 MC_VERSION, FABRIC_LOADER_VERSION, FABRIC_INSTALLER_VERSION, FABRIC_META_URL,
                  SCREEN_NAME, KEEP_BACKUPS, STOP_TIMEOUT, START_WAIT, BACKUP_ON_RESTART,
-                 WEBHOOK_URL, JAR_DOWNLOAD_URL, JAR_SHA256, SYSTEMD_SERVICE_NAME, RUN_AS_USER
+                 WEBHOOK_URL, JAR_DOWNLOAD_URL, JAR_SHA256, SYSTEMD_SERVICE_NAME, RUN_AS_USER,
+                 UI_HOST, UI_PORT, UI_TOKEN
 EOF
 }
 
@@ -507,7 +760,12 @@ case "${1:-}" in
     cmd) shift; send_cmd "$@" ;;
     logs) shift; show_logs "${1:-100}" ;;
     backup) backup_server ;;
+    backups) list_backups ;;
+    restore) shift; restore_backup "${1:-}" ;;
+    fabric-install) shift; fabric_install "${1:-${MC_VERSION}}" "${2:-${FABRIC_LOADER_VERSION}}" "${3:-${FABRIC_INSTALLER_VERSION}}" ;;
     update-jar) update_jar ;;
+    mods) shift; mods_cmd "$@" ;;
+    ui) launch_ui ;;
     install-service) install_service ;;
     help|-h|--help) print_help ;;
     *)
