@@ -348,6 +348,11 @@ mod_src="${TMP_ROOT}/sodium.jar"
 printf 'fake-mod' > "${mod_src}"
 run_mc mods add "${mod_src}" >/dev/null
 assert_contains "$(run_mc mods list)" "enabled" "mods list shows enabled mod"
+if run_mc mods add "${mod_src}" >/dev/null 2>&1; then
+    fail "mods add refuses to overwrite an existing mod"
+else
+    pass "mods add refuses to overwrite an existing mod"
+fi
 run_mc mods disable sodium.jar >/dev/null
 assert_contains "$(run_mc mods list)" "sodium.jar.disabled" "mods disable renames to .disabled"
 run_mc mods enable sodium.jar.disabled >/dev/null
@@ -385,6 +390,29 @@ else
 fi
 run_mc restore "${bname}" >/dev/null
 assert_eq "$(cat "${TMP_ROOT}/server/world.txt")" "original" "restore extracts archive cleanly"
+
+# Reject archives containing parent-directory traversal before extraction.
+python3 - "${TMP_ROOT}/backups/mc_backup_unsafe.tar.gz" <<'PY'
+import io
+import sys
+import tarfile
+
+payload = b"should never be extracted"
+with tarfile.open(sys.argv[1], "w:gz") as archive:
+    item = tarfile.TarInfo("../escape.txt")
+    item.size = len(payload)
+    archive.addfile(item, io.BytesIO(payload))
+PY
+if run_mc restore "mc_backup_unsafe.tar.gz" >/dev/null 2>&1; then
+    fail "restore rejects unsafe archive member paths"
+else
+    pass "restore rejects unsafe archive member paths"
+fi
+if [[ -e "${TMP_ROOT}/escape.txt" ]]; then
+    fail "unsafe backup does not write outside the server directory"
+else
+    pass "unsafe backup does not write outside the server directory"
+fi
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

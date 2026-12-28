@@ -19,8 +19,8 @@ A lightweight Bash + zero-dependency Web UI manager for self-hosted **Fabric** M
 ## Quick Start
 
 ```bash
-git clone https://github.com/blo67-source/redesigned-octo-broccoli.git
-cd redesigned-octo-broccoli
+git clone https://github.com/blo67-source/mc-server-manger.git
+cd mc-server-manger
 cp .env.example .env
 # Edit .env with your MC_DIR, BACKUP_DIR, RAM limits, etc.
 

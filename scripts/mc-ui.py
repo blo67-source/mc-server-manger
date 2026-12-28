@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hmac
+import ipaddress
 import http.server
 import json
 import os
@@ -1198,7 +1199,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return False
 
     def _read_json(self) -> dict[str, Any] | None:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
         if length < 0 or length > MAX_JSON_BYTES:
             self._send_json(413, {"error": "Payload too large"})
             return None
@@ -1385,12 +1390,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not is_safe_filename(filename) or not filename.endswith(".jar"):
                 self._send_json(400, {"error": "Filename must be a safe .jar name"})
                 return
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
             if length <= 0 or length > MAX_UPLOAD_BYTES:
                 self._send_json(413, {"error": "Upload size must be between 1 byte and 200 MiB"})
                 return
             mods_dir = MC_DIR / "mods"
             mods_dir.mkdir(parents=True, exist_ok=True)
+            target = mods_dir / filename
+            if target.exists():
+                self._send_json(409, {"error": "A mod with that filename already exists"})
+                return
             fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".jar", dir=mods_dir)
             tmp_path = Path(tmp_name)
             try:
@@ -1406,11 +1419,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise ValueError("Incomplete upload")
                 if not validate_zip_file(tmp_path):
                     raise ValueError("Uploaded file is not a valid JAR/ZIP archive")
-                os.replace(tmp_path, mods_dir / filename)
-            except ValueError as exc:
-                tmp_path.unlink(missing_ok=True)
+                try:
+                    # Hard-link creation is atomic and fails rather than replacing an existing mod.
+                    os.link(tmp_path, target)
+                except FileExistsError:
+                    self._send_json(409, {"error": "A mod with that filename already exists"})
+                    return
+            except (OSError, ValueError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
+            finally:
+                tmp_path.unlink(missing_ok=True)
             self._send_json(200, {"ok": True, "output": f"Installed mod: {filename}"})
             return
 
@@ -1434,8 +1453,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    try:
+        is_loopback = ipaddress.ip_address(UI_HOST.strip("[]")).is_loopback
+    except ValueError:
+        is_loopback = UI_HOST.lower() == "localhost"
+    if not is_loopback and not UI_TOKEN:
+        raise SystemExit(
+            "Refusing to expose the dashboard on a non-localhost address without UI_TOKEN. "
+            "Set a strong UI_TOKEN or bind UI_HOST to 127.0.0.1."
+        )
     server = http.server.ThreadingHTTPServer((UI_HOST, UI_PORT), Handler)
-    auth_state = "token required" if UI_TOKEN else "no token (localhost recommended)"
+    auth_state = "token required" if UI_TOKEN else "localhost only (no token)"
     print(f"Fabric MC Manager UI running at http://{UI_HOST}:{UI_PORT} ({auth_state})")
     try:
         server.serve_forever()

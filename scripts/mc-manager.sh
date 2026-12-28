@@ -395,8 +395,27 @@ restore_backup() {
         die "Stop the server before restoring a backup."
     fi
 
+    require_cmd python3
+    python3 - "${full_path}" <<'PY'
+import pathlib
+import sys
+import tarfile
+
+archive = sys.argv[1]
+try:
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf.getmembers():
+            path = pathlib.PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError(f"unsafe archive path: {member.name}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"unsupported archive entry: {member.name}")
+except (OSError, tarfile.TarError, ValueError) as exc:
+    raise SystemExit(f"Error: refusing unsafe or invalid backup archive: {exc}")
+PY
+
     mkdir -p -- "${MC_DIR}"
-    tar -xzf "${full_path}" -C "${MC_DIR}"
+    tar -xzf "${full_path}" --no-same-owner --no-same-permissions -C "${MC_DIR}"
     echo "Restored backup: ${archive} -> ${MC_DIR}"
     notify "[Minecraft] Restored backup: ${archive}"
 }
@@ -549,6 +568,7 @@ mods_cmd() {
                 dest_name="$(basename -- "${source%%\?*}")"
                 validate_basename "mod filename" "${dest_name}"
                 [[ "${dest_name}" == *.jar ]] || die "URL must point to a .jar file."
+                [[ ! -e "${mods_dir}/${dest_name}" ]] || die "Mod already exists: ${dest_name} (remove it first to replace it)."
                 tmp_mod="$(mktemp "${mods_dir}/.mod-XXXXXX.jar")"
                 if ! curl -fsSL --connect-timeout 10 "${source}" -o "${tmp_mod}"; then
                     rm -f -- "${tmp_mod}"
@@ -559,6 +579,7 @@ mods_cmd() {
                 dest_name="$(basename -- "${source}")"
                 validate_basename "mod filename" "${dest_name}"
                 [[ "${dest_name}" == *.jar ]] || die "Mod file must end with .jar."
+                [[ ! -e "${mods_dir}/${dest_name}" ]] || die "Mod already exists: ${dest_name} (remove it first to replace it)."
                 tmp_mod="$(mktemp "${mods_dir}/.mod-XXXXXX.jar")"
                 cp -- "${source}" "${tmp_mod}"
             fi
@@ -566,7 +587,11 @@ mods_cmd() {
                 rm -f -- "${tmp_mod}"
                 die "File is not a valid JAR/ZIP archive."
             fi
-            mv -f -- "${tmp_mod}" "${mods_dir}/${dest_name}"
+            if ! ln -- "${tmp_mod}" "${mods_dir}/${dest_name}"; then
+                rm -f -- "${tmp_mod}"
+                die "Could not install mod (the destination may already exist): ${dest_name}"
+            fi
+            rm -f -- "${tmp_mod}"
             echo "Installed mod: ${mods_dir}/${dest_name}"
             ;;
         enable)
