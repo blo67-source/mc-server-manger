@@ -188,6 +188,11 @@ class TestMcUi(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn(b"already exists", raw)
 
+    def test_external_bind_requires_authentication(self):
+        with mock.patch.object(self.ui, "UI_HOST", "0.0.0.0"), mock.patch.object(self.ui, "UI_TOKEN", ""):
+            with self.assertRaises(SystemExit):
+                self.ui.main()
+
     def test_fabric_versions_and_install_validation(self):
         hdr = {"X-UI-Token": "secret-token"}
         status, _, raw = self.req("GET", "/api/fabric/versions", headers=hdr)
