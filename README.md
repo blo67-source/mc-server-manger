@@ -2,6 +2,8 @@
 
 A lightweight Bash + zero-dependency Web UI manager for self-hosted **Fabric** Minecraft servers on Linux.
 
+> **New here?** Follow the step-by-step **[Tutorial](docs/TUTORIAL.md)** to set up Fabric, mods, backups, `systemd`, and the Web UI from scratch.
+
 ## Features
 
 - **Fabric-first setup**: Install or update the official Fabric server launcher JAR directly from `meta.fabricmc.net` (`fabric-install`, `update-jar`)
