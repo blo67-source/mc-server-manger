@@ -348,6 +348,11 @@ mod_src="${TMP_ROOT}/sodium.jar"
 printf 'fake-mod' > "${mod_src}"
 run_mc mods add "${mod_src}" >/dev/null
 assert_contains "$(run_mc mods list)" "enabled" "mods list shows enabled mod"
+if run_mc mods add "${mod_src}" >/dev/null 2>&1; then
+    fail "mods add refuses to overwrite an existing mod"
+else
+    pass "mods add refuses to overwrite an existing mod"
+fi
 run_mc mods disable sodium.jar >/dev/null
 assert_contains "$(run_mc mods list)" "sodium.jar.disabled" "mods disable renames to .disabled"
 run_mc mods enable sodium.jar.disabled >/dev/null
