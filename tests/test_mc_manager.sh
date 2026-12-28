@@ -414,6 +414,52 @@ else
     pass "unsafe backup does not write outside the server directory"
 fi
 
+# 15. cmd rejects control characters and newlines
+reset_state
+printf '\t12345.mc-server\t(Detached)\n' > "${MOCK_STATE_DIR}/screen_list"
+if run_mc cmd $'say hi\nstop' >/dev/null 2>&1; then
+    fail "cmd rejects newline injection"
+else
+    pass "cmd rejects newline injection"
+fi
+if run_mc cmd $'say hi\x03' >/dev/null 2>&1; then
+    fail "cmd rejects control characters"
+else
+    pass "cmd rejects control characters"
+fi
+
+# 16. mods enable/disable refuse to overwrite existing target file
+reset_state
+mkdir -p "${TMP_ROOT}/server/mods"
+printf 'enabled-v2' > "${TMP_ROOT}/server/mods/dup.jar"
+printf 'disabled-v1' > "${TMP_ROOT}/server/mods/dup.jar.disabled"
+if run_mc mods enable dup.jar.disabled >/dev/null 2>&1; then
+    fail "mods enable refuses to overwrite existing enabled mod"
+else
+    pass "mods enable refuses to overwrite existing enabled mod"
+fi
+if run_mc mods disable dup.jar >/dev/null 2>&1; then
+    fail "mods disable refuses to overwrite existing disabled mod"
+else
+    pass "mods disable refuses to overwrite existing disabled mod"
+fi
+assert_eq "$(cat "${TMP_ROOT}/server/mods/dup.jar")" "enabled-v2" "mods enable leaves existing enabled mod intact"
+assert_eq "$(cat "${TMP_ROOT}/server/mods/dup.jar.disabled")" "disabled-v1" "mods disable leaves existing disabled mod intact"
+
+# 17. backup excludes nested BACKUP_DIR inside MC_DIR
+reset_state
+nested_backups="${TMP_ROOT}/server/backups"
+mkdir -p "${nested_backups}"
+echo "old-archive" > "${nested_backups}/mc_backup_old.tar.gz"
+touch -d "2020-01-01 00:00:00" "${nested_backups}/mc_backup_old.tar.gz"
+MC_DIR="${TMP_ROOT}/server" BACKUP_DIR="${nested_backups}" "${SCRIPT}" backup >/dev/null
+latest_nested="$(find "${nested_backups}" -maxdepth 1 -name 'mc_backup_*.tar.gz' ! -name 'mc_backup_old.tar.gz' | head -n 1)"
+if [[ -z "${latest_nested}" ]] || tar -tzf "${latest_nested}" | grep -q 'backups/'; then
+    fail "backup excludes nested BACKUP_DIR inside MC_DIR"
+else
+    pass "backup excludes nested BACKUP_DIR inside MC_DIR"
+fi
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]
