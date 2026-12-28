@@ -33,8 +33,11 @@ load_config() {
         key="${key%"${key##*[![:space:]]}"}"
 
         case "${key}" in
-            MC_DIR|BACKUP_DIR|SERVER_JAR|MIN_RAM|MAX_RAM|EXTRA_JVM_FLAGS|\
+            MC_DIR|BACKUP_DIR|SERVER_TYPE|SERVER_JAR|MIN_RAM|MAX_RAM|EXTRA_JVM_FLAGS|\
             MC_VERSION|FABRIC_LOADER_VERSION|FABRIC_INSTALLER_VERSION|FABRIC_META_URL|\
+            QUILT_META_URL|PAPER_API_URL|PURPUR_API_URL|MOJANG_MANIFEST_URL|\
+            FORGE_PROMO_URL|FORGE_MAVEN_URL|NEOFORGE_MAVEN_URL|\
+            PUMPKIN_BINARY|PUMPKIN_REPO|\
             SCREEN_NAME|KEEP_BACKUPS|STOP_TIMEOUT|START_WAIT|BACKUP_ON_RESTART|\
             WEBHOOK_URL|JAR_DOWNLOAD_URL|JAR_SHA256|SYSTEMD_SERVICE_NAME|RUN_AS_USER|\
             UI_HOST|UI_PORT|UI_TOKEN)
@@ -66,6 +69,7 @@ load_config
 
 MC_DIR="${MC_DIR:-/opt/minecraft/server}"
 BACKUP_DIR="${BACKUP_DIR:-/opt/minecraft/backups}"
+SERVER_TYPE="${SERVER_TYPE:-fabric}"
 SERVER_JAR="${SERVER_JAR:-fabric-server-launch.jar}"
 MIN_RAM="${MIN_RAM:-2G}"
 MAX_RAM="${MAX_RAM:-4G}"
@@ -74,6 +78,15 @@ MC_VERSION="${MC_VERSION:-latest}"
 FABRIC_LOADER_VERSION="${FABRIC_LOADER_VERSION:-latest}"
 FABRIC_INSTALLER_VERSION="${FABRIC_INSTALLER_VERSION:-latest}"
 FABRIC_META_URL="${FABRIC_META_URL:-https://meta.fabricmc.net}"
+QUILT_META_URL="${QUILT_META_URL:-https://meta.quiltmc.org}"
+PAPER_API_URL="${PAPER_API_URL:-https://fill.papermc.io}"
+PURPUR_API_URL="${PURPUR_API_URL:-https://api.purpurmc.org}"
+MOJANG_MANIFEST_URL="${MOJANG_MANIFEST_URL:-https://piston-meta.mojang.com/mc/game/version_manifest_v2.json}"
+FORGE_PROMO_URL="${FORGE_PROMO_URL:-https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json}"
+FORGE_MAVEN_URL="${FORGE_MAVEN_URL:-https://maven.minecraftforge.net}"
+NEOFORGE_MAVEN_URL="${NEOFORGE_MAVEN_URL:-https://maven.neoforged.net}"
+PUMPKIN_BINARY="${PUMPKIN_BINARY:-pumpkin}"
+PUMPKIN_REPO="${PUMPKIN_REPO:-Pumpkin-MC/Pumpkin}"
 SCREEN_NAME="${SCREEN_NAME:-mc-server}"
 KEEP_BACKUPS="${KEEP_BACKUPS:-7}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-30}"
@@ -200,8 +213,38 @@ notify() {
     fi
 }
 
+STATE_FILE_NAME=".mc-server-type"
+
+write_server_state() {
+    local stype="$1"
+    local sentry="$2"
+    mkdir -p -- "${MC_DIR}"
+    printf 'SERVER_TYPE=%s\nSERVER_ENTRY=%s\n' "${stype}" "${sentry}" > "${MC_DIR}/${STATE_FILE_NAME}"
+}
+
+read_server_state() {
+    ACTIVE_SERVER_TYPE="${SERVER_TYPE}"
+    ACTIVE_SERVER_ENTRY="${SERVER_JAR}"
+    local sf="${MC_DIR}/${STATE_FILE_NAME}"
+    if [[ -f "${sf}" ]]; then
+        local line k v
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%$'\r'}"
+            [[ "${line}" == *=* ]] || continue
+            k="${line%%=*}"
+            v="${line#*=}"
+            case "${k}" in
+                SERVER_TYPE) ACTIVE_SERVER_TYPE="${v}" ;;
+                SERVER_ENTRY) ACTIVE_SERVER_ENTRY="${v}" ;;
+            esac
+        done < "${sf}"
+    fi
+    if [[ "${ACTIVE_SERVER_TYPE}" == "pumpkin" && "${ACTIVE_SERVER_ENTRY}" == "${SERVER_JAR}" && ! -f "${sf}" ]]; then
+        ACTIVE_SERVER_ENTRY="${PUMPKIN_BINARY}"
+    fi
+}
+
 start_server() {
-    require_cmd java
     require_cmd screen
     require_uint "START_WAIT" "${START_WAIT}"
 
@@ -210,16 +253,42 @@ start_server() {
         return 0
     fi
     [[ -d "${MC_DIR}" ]] || die "Server directory not found: ${MC_DIR}"
-    [[ -f "${MC_DIR}/${SERVER_JAR}" ]] || die "JAR not found: ${MC_DIR}/${SERVER_JAR}"
 
-    if [[ -f "${MC_DIR}/eula.txt" ]] \
-        && grep -qiE '^[[:space:]]*eula[[:space:]]*=[[:space:]]*false' "${MC_DIR}/eula.txt" \
-        && ! grep -qiE '^[[:space:]]*eula[[:space:]]*=[[:space:]]*true' "${MC_DIR}/eula.txt"; then
-        echo "Warning: ${MC_DIR}/eula.txt has eula=false; the server may exit immediately." >&2
+    read_server_state
+    local stype="${ACTIVE_SERVER_TYPE}"
+    local sentry="${ACTIVE_SERVER_ENTRY}"
+
+    if [[ "${stype}" == "pumpkin" ]]; then
+        [[ -x "${MC_DIR}/${sentry}" ]] || die "Pumpkin binary not found or not executable: ${MC_DIR}/${sentry}"
+        screen -dmS "${SCREEN_NAME}" bash -c 'cd -- "$1" && exec "./$2"' _ \
+            "${MC_DIR}" "${sentry}"
+    elif [[ "${stype}" == "forge" || "${stype}" == "neoforge" ]]; then
+        require_cmd java
+        if [[ -f "${MC_DIR}/eula.txt" ]] \
+            && grep -qiE '^[[:space:]]*eula[[:space:]]*=[[:space:]]*false' "${MC_DIR}/eula.txt" \
+            && ! grep -qiE '^[[:space:]]*eula[[:space:]]*=[[:space:]]*true' "${MC_DIR}/eula.txt"; then
+            echo "Warning: ${MC_DIR}/eula.txt has eula=false; the server may exit immediately." >&2
+        fi
+        if [[ -f "${MC_DIR}/${sentry}" && "${sentry}" == *.txt ]]; then
+            screen -dmS "${SCREEN_NAME}" bash -c 'cd -- "$1" && shift && exec java "$@"' _ \
+                "${MC_DIR}" "${JVM_FLAGS[@]}" "@${sentry}" nogui
+        elif [[ -f "${MC_DIR}/run.sh" ]]; then
+            screen -dmS "${SCREEN_NAME}" bash -c 'cd -- "$1" && exec bash ./run.sh nogui' _ \
+                "${MC_DIR}"
+        else
+            die "Forge/NeoForge launcher not found in ${MC_DIR} (expected ${sentry} or run.sh)."
+        fi
+    else
+        require_cmd java
+        [[ -f "${MC_DIR}/${sentry}" ]] || die "JAR not found: ${MC_DIR}/${sentry}"
+        if [[ -f "${MC_DIR}/eula.txt" ]] \
+            && grep -qiE '^[[:space:]]*eula[[:space:]]*=[[:space:]]*false' "${MC_DIR}/eula.txt" \
+            && ! grep -qiE '^[[:space:]]*eula[[:space:]]*=[[:space:]]*true' "${MC_DIR}/eula.txt"; then
+            echo "Warning: ${MC_DIR}/eula.txt has eula=false; the server may exit immediately." >&2
+        fi
+        screen -dmS "${SCREEN_NAME}" bash -c 'cd -- "$1" && shift && exec java "$@"' _ \
+            "${MC_DIR}" "${JVM_FLAGS[@]}" -jar "${sentry}" nogui
     fi
-
-    screen -dmS "${SCREEN_NAME}" bash -c 'cd -- "$1" && shift && exec java "$@"' _ \
-        "${MC_DIR}" "${JVM_FLAGS[@]}" -jar "${SERVER_JAR}" nogui
 
     if [[ "${START_WAIT}" -gt 0 ]]; then
         sleep "${START_WAIT}"
@@ -230,8 +299,8 @@ start_server() {
         return 1
     fi
 
-    echo "Server started (${SCREEN_NAME})."
-    notify "[Minecraft] '${SCREEN_NAME}' started."
+    echo "Server started (${SCREEN_NAME}, ${stype})."
+    notify "[Minecraft] '${SCREEN_NAME}' (${stype}) started."
 }
 
 stop_server() {
@@ -275,11 +344,16 @@ stats_server() {
     require_cmd pgrep
     require_cmd ps
 
-    local jar_re pids
-    jar_re="$(escape_ere "${SERVER_JAR}")"
-    pids="$(pgrep -d, -f "[j]ava.*${jar_re}" || true)"
+    read_server_state
+    local entry_re pids
+    entry_re="$(escape_ere "${ACTIVE_SERVER_ENTRY}")"
+    if [[ "${ACTIVE_SERVER_TYPE}" == "pumpkin" ]]; then
+        pids="$(pgrep -d, -f "(^|/)${entry_re}($| )" || true)"
+    else
+        pids="$(pgrep -d, -f "[j]ava.*${entry_re}" || true)"
+    fi
     if [[ -z "${pids}" ]]; then
-        echo "No active Java process found."
+        echo "No active server process found."
         return 0
     fi
     ps -p "${pids}" -o pid,ppid,%cpu,%mem,rss,etime,cmd --sort=-%mem
@@ -502,27 +576,50 @@ fabric_jar_url() {
         "${FABRIC_META_URL%/}" "${mc_ver}" "${loader_ver}" "${installer_ver}"
 }
 
+validate_version() {
+    local label="$1"
+    local val="$2"
+    if [[ ! "${val}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        die "Invalid ${label}: '${val}'."
+    fi
+}
+
 install_jar_from_url() {
     local url="$1"
     local require_existing_backup="${2:-1}"
+    local expected_sha256="${3:-${JAR_SHA256}}"
+    local expected_sha1="${4:-}"
+    local loader_type="${5:-}"
     require_cmd curl
     [[ -n "${url}" ]] || die "Download URL is empty."
     [[ "${url}" =~ ^https?:// ]] || die "Download URL must start with http:// or https://."
 
     mkdir -p -- "${MC_DIR}" "${MC_DIR}/mods"
+    if [[ "${loader_type}" == "paper" || "${loader_type}" == "folia" || "${loader_type}" == "purpur" ]]; then
+        mkdir -p -- "${MC_DIR}/plugins"
+    fi
     TMP_JAR="$(mktemp "${MC_DIR}/.update-${SERVER_JAR}.XXXXXX")"
     trap cleanup_tmp_jar EXIT
 
     echo "Downloading ${url}..."
-    curl -fsSL --connect-timeout 10 "${url}" -o "${TMP_JAR}"
+    curl -fsSL -A "mc-server-manger/2.0 (https://github.com/blo67-source/mc-server-manger)" \
+        --connect-timeout 10 "${url}" -o "${TMP_JAR}"
     [[ -s "${TMP_JAR}" ]] || die "Downloaded JAR is empty."
 
-    if [[ -n "${JAR_SHA256}" ]]; then
+    if [[ -n "${expected_sha256}" ]]; then
         require_cmd sha256sum
         local actual_sha
         actual_sha="$(sha256sum "${TMP_JAR}" | awk '{print $1}')"
-        if [[ "${actual_sha,,}" != "${JAR_SHA256,,}" ]]; then
-            die "SHA-256 mismatch (expected ${JAR_SHA256}, got ${actual_sha})."
+        if [[ "${actual_sha,,}" != "${expected_sha256,,}" ]]; then
+            die "SHA-256 mismatch (expected ${expected_sha256}, got ${actual_sha})."
+        fi
+    fi
+
+    if [[ -n "${expected_sha1}" ]] && command -v sha1sum >/dev/null 2>&1; then
+        local actual_sha1
+        actual_sha1="$(sha1sum "${TMP_JAR}" | awk '{print $1}')"
+        if [[ "${actual_sha1,,}" != "${expected_sha1,,}" ]]; then
+            die "SHA-1 mismatch (expected ${expected_sha1}, got ${actual_sha1})."
         fi
     fi
 
@@ -547,13 +644,18 @@ install_jar_from_url() {
     TMP_JAR=""
     trap - EXIT
 
+    if [[ -n "${loader_type}" ]]; then
+        write_server_state "${loader_type}" "${SERVER_JAR}"
+    fi
+
     if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
         printf 'eula=false\n' > "${MC_DIR}/eula.txt"
         echo "Created ${MC_DIR}/eula.txt (set eula=true to accept Mojang's EULA before starting)."
     fi
 
-    echo "JAR installed: ${MC_DIR}/${SERVER_JAR}"
-    notify "[Minecraft] Fabric JAR '${SERVER_JAR}' updated."
+    local label="${loader_type:-server}"
+    echo "JAR installed (${label}): ${MC_DIR}/${SERVER_JAR}"
+    notify "[Minecraft] ${label} JAR '${SERVER_JAR}' updated."
 
     if [[ "${was_running}" -eq 1 ]]; then
         start_server
@@ -566,7 +668,483 @@ fabric_install() {
     read -r mc_ver loader_ver installer_ver <<< "${versions}"
     url="$(fabric_jar_url "${mc_ver}" "${loader_ver}" "${installer_ver}")"
     echo "Installing Fabric server (Minecraft ${mc_ver}, Loader ${loader_ver}, Installer ${installer_ver})..."
-    install_jar_from_url "${url}" 0
+    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "" "fabric"
+}
+
+vanilla_install() {
+    local mc_ver="${1:-${MC_VERSION}}"
+    require_cmd curl
+    require_cmd python3
+    if [[ "${mc_ver}" != "latest" ]]; then
+        validate_version "MC_VERSION" "${mc_ver}"
+    fi
+
+    local resolved url sha1
+    read -r resolved url sha1 < <(curl -fsSL --connect-timeout 10 --max-time 20 "${MOJANG_MANIFEST_URL}" | python3 - "${mc_ver}" <<'PY'
+import json, sys, urllib.request
+
+target = sys.argv[1]
+manifest = json.load(sys.stdin)
+if target == "latest":
+    target = manifest["latest"]["release"]
+entry = next((v for v in manifest.get("versions", []) if v.get("id") == target), None)
+if not entry:
+    raise SystemExit(f"Vanilla version not found: {target}")
+req = urllib.request.Request(entry["url"], headers={"User-Agent": "mc-server-manger/2.0"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    meta = json.load(resp)
+srv = meta.get("downloads", {}).get("server")
+if not srv or not srv.get("url"):
+    raise SystemExit(f"No server download found for Vanilla {target}")
+print(target, srv["url"], srv.get("sha1", ""))
+PY
+)
+    [[ -n "${url}" ]] || die "Failed to resolve Vanilla server download URL."
+    echo "Installing Vanilla server (Minecraft ${resolved})..."
+    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "${sha1}" "vanilla"
+}
+
+papermc_install() {
+    local project="$1"
+    local mc_ver="${2:-${MC_VERSION}}"
+    require_cmd curl
+    require_cmd python3
+    if [[ "${mc_ver}" != "latest" ]]; then
+        validate_version "MC_VERSION" "${mc_ver}"
+    fi
+
+    local resolved build_id url sha256
+    read -r resolved build_id url sha256 < <(python3 - "${PAPER_API_URL%/}" "${project}" "${mc_ver}" <<'PY'
+import json, sys, urllib.request
+
+base, project, target = sys.argv[1], sys.argv[2], sys.argv[3]
+ua = {"User-Agent": "mc-server-manger/2.0 (https://github.com/blo67-source/mc-server-manger)"}
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers=ua)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.load(resp)
+
+if target == "latest":
+    proj = fetch_json(f"{base}/v3/projects/{project}/versions")
+    versions = proj.get("versions", [])
+    if not versions:
+        raise SystemExit(f"No versions returned for {project}")
+    target = versions[0]["version"]["id"]
+
+builds = fetch_json(f"{base}/v3/projects/{project}/versions/{target}/builds")
+if not isinstance(builds, list) or not builds:
+    raise SystemExit(f"No builds found for {project} {target}")
+# Prefer the newest STABLE build, falling back to the newest build overall.
+chosen = next((b for b in builds if b.get("channel") == "STABLE"), builds[0])
+dl = chosen.get("downloads", {}).get("server:default")
+if not dl or not dl.get("url"):
+    raise SystemExit(f"No server:default download found for {project} {target}")
+print(target, chosen.get("id", "latest"), dl["url"], dl.get("checksums", {}).get("sha256", ""))
+PY
+)
+    [[ -n "${url}" ]] || die "Failed to resolve ${project} download URL."
+    echo "Installing ${project} server (Minecraft ${resolved}, build ${build_id})..."
+    install_jar_from_url "${url}" 0 "${JAR_SHA256:-${sha256}}" "" "${project}"
+}
+
+purpur_install() {
+    local mc_ver="${1:-${MC_VERSION}}"
+    require_cmd curl
+    require_cmd python3
+    if [[ "${mc_ver}" != "latest" ]]; then
+        validate_version "MC_VERSION" "${mc_ver}"
+    fi
+
+    if [[ "${mc_ver}" == "latest" ]]; then
+        mc_ver="$(curl -fsSL --connect-timeout 10 --max-time 20 "${PURPUR_API_URL%/}/v2/purpur" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+versions = data.get("versions", [])
+if not versions:
+    raise SystemExit("No versions returned from Purpur API.")
+print(versions[-1])
+')"
+    fi
+    validate_version "MC_VERSION" "${mc_ver}"
+    local url="${PURPUR_API_URL%/}/v2/purpur/${mc_ver}/latest/download"
+    echo "Installing Purpur server (Minecraft ${mc_ver})..."
+    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "" "purpur"
+}
+
+quilt_install() {
+    local mc_ver="${1:-${MC_VERSION}}"
+    local loader_ver="${2:-latest}"
+    local installer_ver="${3:-latest}"
+    require_cmd curl
+    require_cmd python3
+    require_cmd java
+
+    local resolved_mc resolved_loader resolved_installer installer_url
+    read -r resolved_mc resolved_loader resolved_installer installer_url < <(python3 - "${QUILT_META_URL%/}" "${mc_ver}" "${loader_ver}" "${installer_ver}" <<'PY'
+import json, sys, urllib.request
+
+base, mc, loader, installer = sys.argv[1:]
+ua = {"User-Agent": "mc-server-manger/2.0"}
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers=ua)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.load(resp)
+
+def pick(items, stable_key="stable"):
+    for item in items:
+        if item.get(stable_key):
+            return item["version"]
+    if items:
+        return items[0]["version"]
+    raise SystemExit("No versions returned from Quilt Meta API.")
+
+if mc == "latest":
+    mc = pick(fetch_json(f"{base}/v3/versions/game"))
+if loader == "latest":
+    loader = pick(fetch_json(f"{base}/v3/versions/loader"))
+if installer == "latest":
+    inst_items = fetch_json(f"{base}/v3/versions/installer")
+    inst_entry = next((i for i in inst_items if i.get("url")), inst_items[0] if inst_items else None)
+    if not inst_entry:
+        raise SystemExit("No Quilt installer returned.")
+    installer = inst_entry["version"]
+    inst_url = inst_entry.get("url") or f"https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/{installer}/quilt-installer-{installer}.jar"
+else:
+    inst_url = f"https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/{installer}/quilt-installer-{installer}.jar"
+print(mc, loader, installer, inst_url)
+PY
+)
+    validate_version "MC_VERSION" "${resolved_mc}"
+    validate_version "QUILT_LOADER_VERSION" "${resolved_loader}"
+    validate_version "QUILT_INSTALLER_VERSION" "${resolved_installer}"
+
+    local was_running=0
+    if command -v screen >/dev/null 2>&1 && is_running; then
+        was_running=1
+        stop_server || die "Aborting Quilt install because the server failed to stop cleanly."
+    fi
+
+    mkdir -p -- "${MC_DIR}" "${MC_DIR}/mods"
+    local tmp_inst
+    tmp_inst="$(mktemp "${MC_DIR}/.quilt-installer-XXXXXX.jar")"
+    echo "Downloading Quilt installer ${resolved_installer}..."
+    if ! curl -fsSL --connect-timeout 10 "${installer_url}" -o "${tmp_inst}"; then
+        rm -f -- "${tmp_inst}"
+        die "Failed to download Quilt installer."
+    fi
+
+    echo "Running Quilt installer (Minecraft ${resolved_mc}, Loader ${resolved_loader})..."
+    if ! java -jar "${tmp_inst}" install server "${resolved_mc}" "${resolved_loader}" --download-server --install-dir="${MC_DIR}"; then
+        rm -f -- "${tmp_inst}"
+        die "Quilt installer failed."
+    fi
+    rm -f -- "${tmp_inst}"
+
+    local entry="quilt-server-launch.jar"
+    if [[ ! -f "${MC_DIR}/${entry}" && -f "${MC_DIR}/${SERVER_JAR}" ]]; then
+        entry="${SERVER_JAR}"
+    fi
+    write_server_state "quilt" "${entry}"
+
+    if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
+        printf 'eula=false\n' > "${MC_DIR}/eula.txt"
+        echo "Created ${MC_DIR}/eula.txt (set eula=true to accept Mojang's EULA before starting)."
+    fi
+    echo "Quilt server installed (${entry})."
+    notify "[Minecraft] Quilt server (${resolved_mc}, ${resolved_loader}) installed."
+
+    if [[ "${was_running}" -eq 1 ]]; then
+        start_server
+    fi
+}
+
+forge_install() {
+    local mc_ver="${1:-${MC_VERSION}}"
+    local loader_ver="${2:-latest}"
+    require_cmd curl
+    require_cmd python3
+    require_cmd java
+
+    local resolved_mc resolved_build full_ver installer_url
+    read -r resolved_mc resolved_build full_ver installer_url < <(python3 - "${FORGE_PROMO_URL}" "${FORGE_MAVEN_URL%/}" "${mc_ver}" "${loader_ver}" <<'PY'
+import json, sys, urllib.request
+
+promo_url, maven_base, mc, build = sys.argv[1:]
+if build != "latest" and mc != "latest":
+    full = f"{mc}-{build}"
+    print(mc, build, full, f"{maven_base}/net/minecraftforge/forge/{full}/forge-{full}-installer.jar")
+    raise SystemExit(0)
+
+req = urllib.request.Request(promo_url, headers={"User-Agent": "mc-server-manger/2.0"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    promos = json.load(resp).get("promos", {})
+
+if mc == "latest":
+    candidates = sorted(
+        {k.rsplit("-", 1)[0] for k in promos if k.endswith("-recommended") or k.endswith("-latest")},
+        key=lambda v: [int(p) if p.isdigit() else 0 for p in v.split(".")],
+    )
+    if not candidates:
+        raise SystemExit("No Forge versions found.")
+    mc = candidates[-1]
+
+if build == "latest":
+    build = promos.get(f"{mc}-recommended") or promos.get(f"{mc}-latest")
+if not build:
+    raise SystemExit(f"No Forge build found for Minecraft {mc}.")
+
+full = f"{mc}-{build}"
+print(mc, build, full, f"{maven_base}/net/minecraftforge/forge/{full}/forge-{full}-installer.jar")
+PY
+)
+    validate_version "MC_VERSION" "${resolved_mc}"
+    validate_version "FORGE_VERSION" "${resolved_build}"
+
+    local was_running=0
+    if command -v screen >/dev/null 2>&1 && is_running; then
+        was_running=1
+        stop_server || die "Aborting Forge install because the server failed to stop cleanly."
+    fi
+
+    mkdir -p -- "${MC_DIR}" "${MC_DIR}/mods"
+    local tmp_inst
+    tmp_inst="$(mktemp "${MC_DIR}/.forge-installer-XXXXXX.jar")"
+    echo "Downloading Forge installer (${full_ver})..."
+    if ! curl -fsSL --connect-timeout 10 "${installer_url}" -o "${tmp_inst}"; then
+        rm -f -- "${tmp_inst}"
+        die "Failed to download Forge installer."
+    fi
+
+    echo "Running Forge installer (${full_ver})..."
+    if ! (cd -- "${MC_DIR}" && java -jar "${tmp_inst}" --installServer); then
+        rm -f -- "${tmp_inst}"
+        die "Forge installer failed."
+    fi
+    rm -f -- "${tmp_inst}" "${MC_DIR}"/*.log 2>/dev/null || true
+
+    local entry="libraries/net/minecraftforge/forge/${full_ver}/unix_args.txt"
+    if [[ ! -f "${MC_DIR}/${entry}" ]]; then
+        entry="$(cd -- "${MC_DIR}" && find libraries/net/minecraftforge/forge -name 'unix_args.txt' 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+    write_server_state "forge" "${entry:-run.sh}"
+
+    if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
+        printf 'eula=false\n' > "${MC_DIR}/eula.txt"
+        echo "Created ${MC_DIR}/eula.txt (set eula=true to accept Mojang's EULA before starting)."
+    fi
+    echo "Forge server installed (${full_ver})."
+    notify "[Minecraft] Forge server (${full_ver}) installed."
+
+    if [[ "${was_running}" -eq 1 ]]; then
+        start_server
+    fi
+}
+
+neoforge_install() {
+    local mc_ver="${1:-${MC_VERSION}}"
+    local loader_ver="${2:-latest}"
+    require_cmd curl
+    require_cmd python3
+    require_cmd java
+
+    local resolved_ver installer_url
+    read -r resolved_ver installer_url < <(python3 - "${NEOFORGE_MAVEN_URL%/}" "${mc_ver}" "${loader_ver}" <<'PY'
+import re, sys, urllib.request, xml.etree.ElementTree as ET
+
+maven_base, mc, build = sys.argv[1:]
+if build != "latest":
+    print(build, f"{maven_base}/releases/net/neoforged/neoforge/{build}/neoforge-{build}-installer.jar")
+    raise SystemExit(0)
+
+url = f"{maven_base}/releases/net/neoforged/neoforge/maven-metadata.xml"
+req = urllib.request.Request(url, headers={"User-Agent": "mc-server-manger/2.0"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    root = ET.fromstring(resp.read())
+versions = [el.text.strip() for el in root.findall("./versioning/versions/version") if el.text]
+if not versions:
+    raise SystemExit("No NeoForge versions found.")
+
+if mc == "latest":
+    stable = [v for v in versions if "-beta" not in v and "-alpha" not in v]
+    chosen = (stable or versions)[-1]
+else:
+    prefix = mc[2:] + "." if mc.startswith("1.") else mc + "."
+    matched = [v for v in versions if v.startswith(prefix)]
+    if not matched:
+        raise SystemExit(f"No NeoForge builds found matching Minecraft {mc}.")
+    stable = [v for v in matched if "-beta" not in v and "-alpha" not in v]
+    chosen = (stable or matched)[-1]
+
+print(chosen, f"{maven_base}/releases/net/neoforged/neoforge/{chosen}/neoforge-{chosen}-installer.jar")
+PY
+)
+    validate_version "NEOFORGE_VERSION" "${resolved_ver}"
+
+    local was_running=0
+    if command -v screen >/dev/null 2>&1 && is_running; then
+        was_running=1
+        stop_server || die "Aborting NeoForge install because the server failed to stop cleanly."
+    fi
+
+    mkdir -p -- "${MC_DIR}" "${MC_DIR}/mods"
+    local tmp_inst
+    tmp_inst="$(mktemp "${MC_DIR}/.neoforge-installer-XXXXXX.jar")"
+    echo "Downloading NeoForge installer (${resolved_ver})..."
+    if ! curl -fsSL --connect-timeout 10 "${installer_url}" -o "${tmp_inst}"; then
+        rm -f -- "${tmp_inst}"
+        die "Failed to download NeoForge installer."
+    fi
+
+    echo "Running NeoForge installer (${resolved_ver})..."
+    if ! (cd -- "${MC_DIR}" && java -jar "${tmp_inst}" --installServer); then
+        rm -f -- "${tmp_inst}"
+        die "NeoForge installer failed."
+    fi
+    rm -f -- "${tmp_inst}" "${MC_DIR}"/*.log 2>/dev/null || true
+
+    local entry="libraries/net/neoforged/neoforge/${resolved_ver}/unix_args.txt"
+    if [[ ! -f "${MC_DIR}/${entry}" ]]; then
+        entry="$(cd -- "${MC_DIR}" && find libraries/net/neoforged/neoforge -name 'unix_args.txt' 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+    write_server_state "neoforge" "${entry:-run.sh}"
+
+    if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
+        printf 'eula=false\n' > "${MC_DIR}/eula.txt"
+        echo "Created ${MC_DIR}/eula.txt (set eula=true to accept Mojang's EULA before starting)."
+    fi
+    echo "NeoForge server installed (${resolved_ver})."
+    notify "[Minecraft] NeoForge server (${resolved_ver}) installed."
+
+    if [[ "${was_running}" -eq 1 ]]; then
+        start_server
+    fi
+}
+
+pumpkin_install() {
+    local requested_ver="${1:-latest}"
+    require_cmd curl
+    require_cmd python3
+
+    local arch asset_name
+    arch="$(uname -m)"
+    case "${arch}" in
+        x86_64|amd64) asset_name="pumpkin-X64-Linux" ;;
+        aarch64|arm64) asset_name="pumpkin-ARM64-Linux" ;;
+        *) die "Unsupported architecture for Pumpkin prebuilt binary: ${arch}" ;;
+    esac
+
+    local tag dl_url checksum_url
+    read -r tag dl_url checksum_url < <(python3 - "${PUMPKIN_REPO}" "${requested_ver}" "${asset_name}" <<'PY'
+import json, sys, urllib.request
+
+repo, target, asset_name = sys.argv[1:]
+api = f"https://api.github.com/repos/{repo}/releases?per_page=20"
+req = urllib.request.Request(api, headers={
+    "User-Agent": "mc-server-manger/2.0",
+    "Accept": "application/vnd.github+json",
+})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    releases = json.load(resp)
+
+chosen = None
+if target == "latest":
+    chosen = next((r for r in releases if not r.get("prerelease") and not r.get("draft")), None)
+    if not chosen and releases:
+        chosen = releases[0]
+else:
+    chosen = next((r for r in releases if r.get("tag_name") == target), None)
+    if not chosen:
+        chosen = next((r for r in releases if target in r.get("tag_name", "")), None)
+if not chosen:
+    raise SystemExit(f"Pumpkin release not found: {target}")
+
+assets = {a["name"]: a["browser_download_url"] for a in chosen.get("assets", [])}
+dl = assets.get(asset_name)
+if not dl:
+    raise SystemExit(f"Asset '{asset_name}' not found in Pumpkin release {chosen.get('tag_name')}")
+print(chosen["tag_name"], dl, assets.get("checksums.sha256", ""))
+PY
+)
+    [[ -n "${dl_url}" ]] || die "Failed to resolve Pumpkin download URL."
+
+    mkdir -p -- "${MC_DIR}" "${MC_DIR}/plugins"
+    TMP_JAR="$(mktemp "${MC_DIR}/.update-${PUMPKIN_BINARY}.XXXXXX")"
+    trap cleanup_tmp_jar EXIT
+
+    echo "Downloading Pumpkin ${tag} (${asset_name})..."
+    curl -fsSL -A "mc-server-manger/2.0" --connect-timeout 10 "${dl_url}" -o "${TMP_JAR}"
+    [[ -s "${TMP_JAR}" ]] || die "Downloaded Pumpkin binary is empty."
+
+    local expected_sha="${JAR_SHA256}"
+    if [[ -z "${expected_sha}" && -n "${checksum_url}" ]]; then
+        expected_sha="$(curl -fsSL -A "mc-server-manger/2.0" --connect-timeout 10 --max-time 15 "${checksum_url}" 2>/dev/null \
+            | awk -v name="${asset_name}" '$2 == name || $2 == ("*" name) { print $1; exit }' || true)"
+    fi
+    if [[ -n "${expected_sha}" ]] && command -v sha256sum >/dev/null 2>&1; then
+        local actual_sha
+        actual_sha="$(sha256sum "${TMP_JAR}" | awk '{print $1}')"
+        if [[ "${actual_sha,,}" != "${expected_sha,,}" ]]; then
+            die "SHA-256 mismatch for Pumpkin (expected ${expected_sha}, got ${actual_sha})."
+        fi
+    fi
+
+    local was_running=0
+    if command -v screen >/dev/null 2>&1 && is_running; then
+        was_running=1
+        stop_server || die "Aborting Pumpkin update because the server failed to stop cleanly."
+    fi
+
+    if [[ -f "${MC_DIR}/${PUMPKIN_BINARY}" ]]; then
+        backup_server
+        cp -p -- "${MC_DIR}/${PUMPKIN_BINARY}" "${MC_DIR}/${PUMPKIN_BINARY}.bak"
+    fi
+
+    chmod +x "${TMP_JAR}"
+    mv -f -- "${TMP_JAR}" "${MC_DIR}/${PUMPKIN_BINARY}"
+    TMP_JAR=""
+    trap - EXIT
+
+    write_server_state "pumpkin" "${PUMPKIN_BINARY}"
+    echo "Pumpkin installed (${tag}, no Java required): ${MC_DIR}/${PUMPKIN_BINARY}"
+    notify "[Minecraft] Pumpkin ${tag} installed."
+
+    if [[ "${was_running}" -eq 1 ]]; then
+        start_server
+    fi
+}
+
+list_loaders() {
+    cat <<'EOF'
+Supported server types / loaders:
+  fabric     Fabric modded server (meta.fabricmc.net)
+  quilt      Quilt modded server (meta.quiltmc.org)
+  vanilla    Official Mojang Vanilla server (piston-meta.mojang.com)
+  paper      Paper high-performance plugin server (fill.papermc.io v3)
+  folia      Folia multithreaded plugin server (fill.papermc.io v3)
+  purpur     Purpur configurable Paper fork (api.purpurmc.org v2)
+  forge      Minecraft Forge modded server (files.minecraftforge.net)
+  neoforge   NeoForge modded server (maven.neoforged.net)
+  pumpkin    Pumpkin fast Rust native server — no Java required (Pumpkin-MC/Pumpkin)
+EOF
+}
+
+install_server() {
+    local stype="${1:-${SERVER_TYPE}}"
+    shift || true
+    case "${stype,,}" in
+        fabric) fabric_install "${1:-${MC_VERSION}}" "${2:-${FABRIC_LOADER_VERSION}}" "${3:-${FABRIC_INSTALLER_VERSION}}" ;;
+        quilt) quilt_install "${1:-${MC_VERSION}}" "${2:-latest}" "${3:-latest}" ;;
+        vanilla) vanilla_install "${1:-${MC_VERSION}}" ;;
+        paper) papermc_install "paper" "${1:-${MC_VERSION}}" ;;
+        folia) papermc_install "folia" "${1:-${MC_VERSION}}" ;;
+        purpur) purpur_install "${1:-${MC_VERSION}}" ;;
+        forge) forge_install "${1:-${MC_VERSION}}" "${2:-latest}" ;;
+        neoforge) neoforge_install "${1:-${MC_VERSION}}" "${2:-latest}" ;;
+        pumpkin) pumpkin_install "${1:-latest}" ;;
+        *) die "Unknown server type '${stype}'. Supported: fabric, quilt, vanilla, paper, folia, purpur, forge, neoforge, pumpkin" ;;
+    esac
 }
 
 mods_cmd() {
@@ -675,14 +1253,22 @@ cleanup_tmp_jar() {
 
 update_jar() {
     local url="${JAR_DOWNLOAD_URL}"
-    if [[ -z "${url}" ]]; then
+    if [[ -n "${url}" ]]; then
+        install_jar_from_url "${url}" 1
+        return
+    fi
+    read_server_state
+    local stype="${ACTIVE_SERVER_TYPE}"
+    if [[ "${stype}" == "fabric" ]]; then
         local versions mc_ver loader_ver installer_ver
         versions="$(resolve_fabric_versions "${MC_VERSION}" "${FABRIC_LOADER_VERSION}" "${FABRIC_INSTALLER_VERSION}")"
         read -r mc_ver loader_ver installer_ver <<< "${versions}"
         url="$(fabric_jar_url "${mc_ver}" "${loader_ver}" "${installer_ver}")"
         echo "Updating Fabric server (Minecraft ${mc_ver}, Loader ${loader_ver}, Installer ${installer_ver})..."
+        install_jar_from_url "${url}" 1 "${JAR_SHA256}" "" "fabric"
+    else
+        install_server "${stype}" "${MC_VERSION}"
     fi
-    install_jar_from_url "${url}" 1
 }
 
 launch_ui() {
@@ -693,6 +1279,7 @@ launch_ui() {
         MC_MANAGER_SCRIPT="${SCRIPT_DIR}/$(basename -- "$0")" \
         MC_DIR="${MC_DIR}" \
         BACKUP_DIR="${BACKUP_DIR}" \
+        SERVER_TYPE="${SERVER_TYPE}" \
         SERVER_JAR="${SERVER_JAR}" \
         MIN_RAM="${MIN_RAM}" \
         MAX_RAM="${MAX_RAM}" \
@@ -701,6 +1288,15 @@ launch_ui() {
         FABRIC_LOADER_VERSION="${FABRIC_LOADER_VERSION}" \
         FABRIC_INSTALLER_VERSION="${FABRIC_INSTALLER_VERSION}" \
         FABRIC_META_URL="${FABRIC_META_URL}" \
+        QUILT_META_URL="${QUILT_META_URL}" \
+        PAPER_API_URL="${PAPER_API_URL}" \
+        PURPUR_API_URL="${PURPUR_API_URL}" \
+        MOJANG_MANIFEST_URL="${MOJANG_MANIFEST_URL}" \
+        FORGE_PROMO_URL="${FORGE_PROMO_URL}" \
+        FORGE_MAVEN_URL="${FORGE_MAVEN_URL}" \
+        NEOFORGE_MAVEN_URL="${NEOFORGE_MAVEN_URL}" \
+        PUMPKIN_BINARY="${PUMPKIN_BINARY}" \
+        PUMPKIN_REPO="${PUMPKIN_REPO}" \
         SCREEN_NAME="${SCREEN_NAME}" \
         KEEP_BACKUPS="${KEEP_BACKUPS}" \
         STOP_TIMEOUT="${STOP_TIMEOUT}" \
@@ -776,31 +1372,36 @@ print_help() {
 Usage: $(basename -- "$0") <command> [args]
 
 Commands:
-  start                                    Start the Fabric server in a detached screen session
+  start                                    Start the configured server in a detached screen session
   stop                                     Gracefully stop the server (fails if STOP_TIMEOUT is exceeded)
   restart                                  Stop, optionally back up (BACKUP_ON_RESTART=true), and start
   status                                   Show whether the server screen session is running
-  stats                                    Show status and Java process resource usage
+  stats                                    Show status and server process resource usage
   console                                  Attach to the live server screen console (Ctrl+A, D to detach)
   cmd <command...>                         Send a console command to the running server
   logs [lines]                             Print the last N lines of logs/latest.log (default: 100)
   backup                                   Create a timestamped .tar.gz backup and prune old archives
   backups                                  List existing backup archives (newest first)
   restore <backup.tar.gz>                  Restore a backup archive (server must be stopped)
-  fabric-install [mc] [loader] [installer] Download and install a Fabric server launcher JAR
-  update-jar                               Update Fabric JAR (or JAR_DOWNLOAD_URL if set), keeping .bak
-  mods <list|add|enable|disable|remove>    Manage Fabric mods in \${MC_DIR}/mods
-  ui                                       Launch the local web dashboard (UI_HOST:UI_PORT)
+  loaders                                  List all supported server types / loaders (including Pumpkin)
+  install <type> [mc] [loader] [installer] Install a server loader: fabric, quilt, vanilla, paper,
+                                           folia, purpur, forge, neoforge, or pumpkin
+  fabric-install [mc] [loader] [installer] Alias for: install fabric [mc] [loader] [installer]
+  update-jar                               Update active server loader (or JAR_DOWNLOAD_URL if set)
+  mods <list|add|enable|disable|remove>    Manage mods in \${MC_DIR}/mods
+  ui                                       Launch the web dashboard (UI_HOST:UI_PORT)
   install-service                          Install and enable a systemd unit for this manager
   help                                     Show this help message
 
 Configuration:
   Set variables in the environment or in .env (or pass CONFIG_FILE=/path/to/file).
-  Key variables: MC_DIR, BACKUP_DIR, SERVER_JAR, MIN_RAM, MAX_RAM, EXTRA_JVM_FLAGS,
-                 MC_VERSION, FABRIC_LOADER_VERSION, FABRIC_INSTALLER_VERSION, FABRIC_META_URL,
-                 SCREEN_NAME, KEEP_BACKUPS, STOP_TIMEOUT, START_WAIT, BACKUP_ON_RESTART,
-                 WEBHOOK_URL, JAR_DOWNLOAD_URL, JAR_SHA256, SYSTEMD_SERVICE_NAME, RUN_AS_USER,
-                 UI_HOST, UI_PORT, UI_TOKEN
+  Key variables: MC_DIR, BACKUP_DIR, SERVER_TYPE, SERVER_JAR, PUMPKIN_BINARY, PUMPKIN_REPO,
+                 MIN_RAM, MAX_RAM, EXTRA_JVM_FLAGS, MC_VERSION, FABRIC_LOADER_VERSION,
+                 FABRIC_INSTALLER_VERSION, FABRIC_META_URL, QUILT_META_URL, PAPER_API_URL,
+                 PURPUR_API_URL, MOJANG_MANIFEST_URL, FORGE_PROMO_URL, FORGE_MAVEN_URL,
+                 NEOFORGE_MAVEN_URL, SCREEN_NAME, KEEP_BACKUPS, STOP_TIMEOUT, START_WAIT,
+                 BACKUP_ON_RESTART, WEBHOOK_URL, JAR_DOWNLOAD_URL, JAR_SHA256,
+                 SYSTEMD_SERVICE_NAME, RUN_AS_USER, UI_HOST, UI_PORT, UI_TOKEN
 EOF
 }
 
@@ -822,6 +1423,8 @@ case "${1:-}" in
     backup) backup_server ;;
     backups) list_backups ;;
     restore) shift; restore_backup "${1:-}" ;;
+    loaders) list_loaders ;;
+    install) shift; install_server "$@" ;;
     fabric-install) shift; fabric_install "${1:-${MC_VERSION}}" "${2:-${FABRIC_LOADER_VERSION}}" "${3:-${FABRIC_INSTALLER_VERSION}}" ;;
     update-jar) update_jar ;;
     mods) shift; mods_cmd "$@" ;;

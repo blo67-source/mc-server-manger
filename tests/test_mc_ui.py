@@ -265,6 +265,54 @@ class TestMcUi(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.ui.main()
 
+    def test_loaders_and_server_install(self):
+        hdr = {"X-UI-Token": "secret-token", "Content-Type": "application/json"}
+
+        status, _, raw = self.req("GET", "/api/loaders", headers=hdr)
+        self.assertEqual(status, 200)
+        ids = {item["id"] for item in json.loads(raw)["loaders"]}
+        for expected in ("fabric", "quilt", "paper", "folia", "purpur", "vanilla", "forge", "neoforge", "pumpkin"):
+            self.assertIn(expected, ids)
+
+        # Reject unsupported loader
+        status, _, _ = self.req(
+            "POST",
+            "/api/server/install",
+            body=json.dumps({"type": "badloader", "mc": "latest"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 400)
+
+        # Install Pumpkin
+        status, _, raw = self.req(
+            "POST",
+            "/api/server/install",
+            body=json.dumps({"type": "pumpkin", "mc": "latest"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:install pumpkin latest", json.loads(raw)["output"])
+
+        # Install Paper
+        status, _, raw = self.req(
+            "POST",
+            "/api/server/install",
+            body=json.dumps({"type": "paper", "mc": "26.3"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:install paper 26.3", json.loads(raw)["output"])
+
+        # Install NeoForge with loader version
+        status, _, raw = self.req(
+            "POST",
+            "/api/server/install",
+            body=json.dumps({"type": "neoforge", "mc": "26.3", "loader": "26.3.0.119"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:install neoforge 26.3 26.3.0.119", json.loads(raw)["output"])
+
 
 if __name__ == "__main__":
     unittest.main()

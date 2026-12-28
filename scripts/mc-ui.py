@@ -28,7 +28,9 @@ MANAGER_SCRIPT = Path(
 ).resolve()
 MC_DIR = Path(os.environ.get("MC_DIR", "/opt/minecraft/server"))
 BACKUP_DIR = Path(os.environ.get("BACKUP_DIR", "/opt/minecraft/backups"))
+SERVER_TYPE = os.environ.get("SERVER_TYPE", "fabric")
 SERVER_JAR = os.environ.get("SERVER_JAR", "fabric-server-launch.jar")
+PUMPKIN_BINARY = os.environ.get("PUMPKIN_BINARY", "pumpkin")
 MIN_RAM = os.environ.get("MIN_RAM", "2G")
 MAX_RAM = os.environ.get("MAX_RAM", "4G")
 SCREEN_NAME = os.environ.get("SCREEN_NAME", "mc-server")
@@ -40,9 +42,40 @@ UI_HOST = os.environ.get("UI_HOST", "127.0.0.1")
 UI_PORT = int(os.environ.get("UI_PORT", "8080"))
 UI_TOKEN = os.environ.get("UI_TOKEN", "")
 
+SUPPORTED_LOADERS: list[dict[str, str]] = [
+    {"id": "fabric", "name": "Fabric", "kind": "mods", "runtime": "Java"},
+    {"id": "quilt", "name": "Quilt", "kind": "mods", "runtime": "Java"},
+    {"id": "paper", "name": "Paper", "kind": "plugins", "runtime": "Java"},
+    {"id": "folia", "name": "Folia", "kind": "plugins", "runtime": "Java"},
+    {"id": "purpur", "name": "Purpur", "kind": "plugins", "runtime": "Java"},
+    {"id": "vanilla", "name": "Vanilla (Mojang)", "kind": "vanilla", "runtime": "Java"},
+    {"id": "forge", "name": "Forge", "kind": "mods", "runtime": "Java"},
+    {"id": "neoforge", "name": "NeoForge", "kind": "mods", "runtime": "Java"},
+    {"id": "pumpkin", "name": "Pumpkin (Rust)", "kind": "plugins", "runtime": "Native (no Java)"},
+]
+SUPPORTED_LOADER_IDS = {item["id"] for item in SUPPORTED_LOADERS}
+
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._+-][A-Za-z0-9._+ -]*$")
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def read_active_server_state() -> tuple[str, str]:
+    stype = SERVER_TYPE
+    sentry = PUMPKIN_BINARY if stype == "pumpkin" else SERVER_JAR
+    state_file = MC_DIR / ".mc-server-type"
+    if state_file.is_file():
+        for raw_line in state_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" not in raw_line:
+                continue
+            k, v = raw_line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k == "SERVER_TYPE" and v:
+                stype = v
+            elif k == "SERVER_ENTRY" and v:
+                sentry = v
+    return stype, sentry
 
 
 def is_safe_filename(name: str) -> bool:
@@ -593,7 +626,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="tab active" data-tab="overview">Console &amp; Stats</button>
     <button class="tab" data-tab="mods">Mods <span id="mods-tab-count" class="muted"></span></button>
     <button class="tab" data-tab="backups">Backups <span id="backups-tab-count" class="muted"></span></button>
-    <button class="tab" data-tab="fabric">Fabric Setup</button>
+    <button class="tab" data-tab="fabric">Server Setup</button>
   </div>
 
   <!-- Overview / Console -->
@@ -677,30 +710,52 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- Fabric Setup -->
+  <!-- Server Setup -->
   <section id="panel-fabric" class="panel">
     <div class="card">
       <div class="card-header">
-        <h2>Install / Update Fabric Server JAR</h2>
-        <button class="small" onclick="loadFabricVersions()">Reload Versions</button>
+        <h2>Install / Update Server Loader</h2>
+        <button class="small" onclick="loadFabricVersions()">Reload Fabric Versions</button>
       </div>
       <div class="form-grid">
         <div class="field">
+          <label for="loader-type">Server Type / Loader</label>
+          <select id="loader-type" onchange="onLoaderTypeChange()">
+            <option value="fabric">Fabric (Mods • Java)</option>
+            <option value="quilt">Quilt (Mods • Java)</option>
+            <option value="paper">Paper (Plugins • Java)</option>
+            <option value="folia">Folia (Multithreaded Plugins • Java)</option>
+            <option value="purpur">Purpur (Plugins • Java)</option>
+            <option value="vanilla">Vanilla (Mojang • Java)</option>
+            <option value="forge">Forge (Mods • Java)</option>
+            <option value="neoforge">NeoForge (Mods • Java)</option>
+            <option value="pumpkin">Pumpkin (Rust • No Java Required)</option>
+          </select>
+        </div>
+        <div class="field" id="field-generic-mc" style="display:none">
+          <label for="generic-mc" id="label-generic-mc">Minecraft Version</label>
+          <input type="text" id="generic-mc" value="latest" placeholder="latest or e.g. 1.21.4">
+        </div>
+        <div class="field" id="field-generic-loader" style="display:none">
+          <label for="generic-loader">Loader / Build Version</label>
+          <input type="text" id="generic-loader" value="latest" placeholder="latest">
+        </div>
+        <div class="field" id="field-fabric-mc">
           <label for="fabric-mc">Minecraft Version</label>
           <select id="fabric-mc"><option value="latest">latest</option></select>
         </div>
-        <div class="field">
+        <div class="field" id="field-fabric-loader">
           <label for="fabric-loader">Fabric Loader</label>
           <select id="fabric-loader"><option value="latest">latest</option></select>
         </div>
-        <div class="field">
+        <div class="field" id="field-fabric-installer">
           <label for="fabric-installer">Fabric Installer</label>
           <select id="fabric-installer"><option value="latest">latest</option></select>
         </div>
       </div>
       <div class="row">
-        <button class="primary" onclick="installFabric()">Install / Update Fabric JAR</button>
-        <span class="muted" style="font-size:12px;">Backs up and restarts automatically if the server is running.</span>
+        <button class="primary" onclick="installServer()">Install / Update Server</button>
+        <span id="loader-hint" class="muted" style="font-size:12px;">Backs up and restarts automatically if the server is running.</span>
       </div>
       <pre id="fabric-output" class="output"></pre>
     </div>
@@ -795,7 +850,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       pill.className = "pill " + (data.running ? "running" : "stopped");
       pill.innerHTML = `<span class="dot"></span>${data.running ? "RUNNING" : "STOPPED"}`;
       document.getElementById("subtitle").textContent =
-        `${data.config.serverJar} • ${data.config.minRam}/${data.config.maxRam}` +
+        `${(data.serverType || "fabric").toUpperCase()} • ${data.serverEntry || data.config.serverJar}` +
+        (data.serverType === "pumpkin" ? " • Native Rust" : ` • ${data.config.minRam}/${data.config.maxRam}`) +
         (data.session ? ` • ${data.session}` : "");
 
       const p = data.process;
@@ -809,25 +865,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.getElementById("backups-tab-count").textContent = `(${data.backupCount})`;
 
       const notice = document.getElementById("eula-notice");
-      if (data.eula === "declined" || data.eula === "missing") {
+      if (data.serverType !== "pumpkin" && (data.eula === "declined" || data.eula === "missing")) {
         notice.style.display = "block";
         notice.textContent = data.eula === "declined"
           ? `Mojang EULA is set to eula=false in ${data.config.mcDir}/eula.txt. Set eula=true before starting.`
-          : `No server JAR / eula.txt found yet in ${data.config.mcDir}. Use the Fabric Setup tab to install.`;
+          : `No server JAR / eula.txt found yet in ${data.config.mcDir}. Use the Server Setup tab to install.`;
       } else {
         notice.style.display = "none";
       }
 
       const cfg = document.getElementById("config-grid");
       const pairs = [
+        ["Active Loader", `${data.serverType || "fabric"} (${data.serverEntry || data.config.serverJar})`],
         ["Server Directory", data.config.mcDir],
         ["Backup Directory", data.config.backupDir],
         ["Server JAR", data.config.serverJar],
         ["RAM Allocation", `${data.config.minRam} → ${data.config.maxRam}`],
         ["Screen Session", data.config.screenName],
-        ["Default Fabric MC", data.config.mcVersion],
-        ["Default Loader", data.config.loaderVersion],
-        ["Fabric Meta URL", data.config.fabricMetaUrl],
+        ["Default MC Version", data.config.mcVersion],
+        ["Default Fabric Loader", data.config.loaderVersion],
       ];
       cfg.innerHTML = pairs.map(([k, v]) =>
         `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`
@@ -1108,21 +1164,44 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  async function installFabric() {
-    const mc = document.getElementById("fabric-mc").value;
-    const loader = document.getElementById("fabric-loader").value;
-    const installer = document.getElementById("fabric-installer").value;
+  function onLoaderTypeChange() {
+    const type = document.getElementById("loader-type").value;
+    const isFabric = type === "fabric";
+    const needsLoader = type === "quilt" || type === "forge" || type === "neoforge";
+    document.getElementById("field-fabric-mc").style.display = isFabric ? "" : "none";
+    document.getElementById("field-fabric-loader").style.display = isFabric ? "" : "none";
+    document.getElementById("field-fabric-installer").style.display = isFabric ? "" : "none";
+    document.getElementById("field-generic-mc").style.display = isFabric ? "none" : "";
+    document.getElementById("field-generic-loader").style.display = needsLoader ? "" : "none";
+    document.getElementById("label-generic-mc").textContent =
+      type === "pumpkin" ? "Pumpkin Release Tag" : "Minecraft Version";
+    document.getElementById("loader-hint").textContent =
+      type === "pumpkin"
+        ? "Native Rust binary — no Java or EULA required. Downloads the matching Linux release from Pumpkin-MC/Pumpkin."
+        : "Backs up and restarts automatically if the server is running.";
+  }
+
+  async function installServer() {
+    const type = document.getElementById("loader-type").value;
+    const isFabric = type === "fabric";
+    const mc = isFabric
+      ? document.getElementById("fabric-mc").value
+      : (document.getElementById("generic-mc").value.trim() || "latest");
+    const loader = isFabric
+      ? document.getElementById("fabric-loader").value
+      : (document.getElementById("generic-loader").value.trim() || "latest");
+    const installer = isFabric ? document.getElementById("fabric-installer").value : "latest";
     const out = document.getElementById("fabric-output");
     out.style.display = "block";
-    out.textContent = "Installing Fabric server launcher JAR...";
+    out.textContent = `Installing ${type} (${mc})...`;
     try {
-      const data = await api("/api/fabric/install", {
+      const data = await api("/api/server/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mc, loader, installer }),
+        body: JSON.stringify({ type, mc, loader, installer }),
       });
       out.textContent = data.output || "Done.";
-      showToast("Fabric JAR installed");
+      showToast(`${type} installed successfully`);
       await loadStatus();
     } catch (err) {
       out.textContent = err.message;
@@ -1259,10 +1338,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             info = parse_stats_output(out)
             mods = list_mods()
             backups = list_backups()
+            active_type, active_entry = read_active_server_state()
             info.update(
                 {
                     "ok": code == 0,
                     "error": err.strip() if code != 0 else "",
+                    "serverType": active_type,
+                    "serverEntry": active_entry,
                     "eula": get_eula_status(),
                     "totalMods": len(mods),
                     "enabledMods": sum(1 for m in mods if m["enabled"]),
@@ -1270,6 +1352,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "config": {
                         "mcDir": str(MC_DIR),
                         "backupDir": str(BACKUP_DIR),
+                        "serverType": active_type,
                         "serverJar": SERVER_JAR,
                         "minRam": MIN_RAM,
                         "maxRam": MAX_RAM,
@@ -1281,6 +1364,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 }
             )
             self._send_json(200, info)
+            return
+
+        if path == "/api/loaders":
+            active_type, active_entry = read_active_server_state()
+            self._send_json(
+                200,
+                {"activeType": active_type, "activeEntry": active_entry, "loaders": SUPPORTED_LOADERS},
+            )
             return
 
         if path == "/api/logs":
@@ -1460,6 +1551,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 tmp_path.unlink(missing_ok=True)
             self._send_json(200, {"ok": True, "output": f"Installed mod: {filename}"})
+            return
+
+        if path == "/api/server/install":
+            body = self._read_json()
+            if body is None:
+                return
+            stype = str(body.get("type", "fabric")).strip().lower()
+            if stype not in SUPPORTED_LOADER_IDS:
+                self._send_json(400, {"error": f"Unsupported loader type: {stype}"})
+                return
+            mc = str(body.get("mc", "latest")).strip() or "latest"
+            loader = str(body.get("loader", "latest")).strip() or "latest"
+            installer = str(body.get("installer", "latest")).strip() or "latest"
+            for label, val in (("mc", mc), ("loader", loader), ("installer", installer)):
+                if not SAFE_VERSION_RE.match(val):
+                    self._send_json(400, {"error": f"Invalid {label} version"})
+                    return
+            args = ["install", stype, mc]
+            if stype in ("fabric", "quilt"):
+                args.extend([loader, installer])
+            elif stype in ("forge", "neoforge"):
+                args.append(loader)
+            code, out, err = run_manager(args, timeout=300)
+            combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
+            self._send_json(200 if code == 0 else 500, {"ok": code == 0, "output": combined})
             return
 
         if path == "/api/fabric/install":

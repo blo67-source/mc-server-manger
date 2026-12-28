@@ -460,6 +460,33 @@ else
     pass "backup excludes nested BACKUP_DIR inside MC_DIR"
 fi
 
+# 18. loaders list includes all supported loaders and Pumpkin
+loaders_out="$("${SCRIPT}" loaders)"
+for loader in fabric quilt vanilla paper folia purpur forge neoforge pumpkin; do
+    assert_contains "${loaders_out}" "${loader}" "loaders lists ${loader}"
+done
+if run_mc install unknown-loader >/dev/null 2>&1; then
+    fail "install rejects unknown server type"
+else
+    pass "install rejects unknown server type"
+fi
+
+# 19. Pumpkin native binary starts without java and writes/reads server state
+reset_state
+printf 'SERVER_TYPE=pumpkin\nSERVER_ENTRY=pumpkin\n' > "${TMP_ROOT}/server/.mc-server-type"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${TMP_ROOT}/server/pumpkin"
+chmod +x "${TMP_ROOT}/server/pumpkin"
+run_mc start >/dev/null
+assert_contains "$(cat "${MOCK_STATE_DIR}/screen_calls")" "./\$2" "start launches Pumpkin native binary"
+
+# 20. Forge/NeoForge start uses unix_args.txt when present
+reset_state
+mkdir -p "${TMP_ROOT}/server/libraries/net/neoforged/neoforge/26.3.0.1"
+touch "${TMP_ROOT}/server/libraries/net/neoforged/neoforge/26.3.0.1/unix_args.txt"
+printf 'SERVER_TYPE=neoforge\nSERVER_ENTRY=libraries/net/neoforged/neoforge/26.3.0.1/unix_args.txt\n' > "${TMP_ROOT}/server/.mc-server-type"
+run_mc start >/dev/null
+assert_contains "$(cat "${MOCK_STATE_DIR}/screen_calls")" "@libraries/net/neoforged/neoforge/26.3.0.1/unix_args.txt" "start launches NeoForge via unix_args.txt"
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]
