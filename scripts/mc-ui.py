@@ -1463,7 +1463,7 @@ def main() -> None:
             "Set a strong UI_TOKEN or bind UI_HOST to 127.0.0.1."
         )
     server = http.server.ThreadingHTTPServer((UI_HOST, UI_PORT), Handler)
-    auth_state = "token required" if UI_TOKEN else "localhost only (no token)")
+    auth_state = "token required" if UI_TOKEN else "localhost only (no token)"
     print(f"Fabric MC Manager UI running at http://{UI_HOST}:{UI_PORT} ({auth_state})")
     try:
         server.serve_forever()
