@@ -176,12 +176,17 @@ class TestMcUi(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
-        # Accept valid JAR
+        # Accept a new valid JAR, but never silently overwrite an installed mod.
         status, _, _ = self.req(
             "POST", "/api/mods/upload", body=make_valid_jar_bytes(), headers={**hdr, "X-Filename": "sodium.jar"}
         )
         self.assertEqual(status, 200)
         self.assertTrue((self.mods_dir / "sodium.jar").is_file())
+        status, _, raw = self.req(
+            "POST", "/api/mods/upload", body=make_valid_jar_bytes(), headers={**hdr, "X-Filename": "sodium.jar"}
+        )
+        self.assertEqual(status, 409)
+        self.assertIn(b"already exists", raw)
 
     def test_fabric_versions_and_install_validation(self):
         hdr = {"X-UI-Token": "secret-token"}
