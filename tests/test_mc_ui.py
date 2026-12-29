@@ -149,6 +149,52 @@ class TestMcUi(unittest.TestCase):
         self.assertEqual(data["eula"], "accepted")
         self.assertNotIn("secret-token", raw.decode("utf-8"))
 
+    def test_status_does_not_recursively_scan_world_files(self):
+        world = self.mc_dir / "world"
+        world.mkdir()
+        (world / "level.dat").write_bytes(b"world")
+        with mock.patch.object(self.ui, "_dir_size_bytes", side_effect=AssertionError("unexpected scan")):
+            status, _, raw = self.req("GET", "/api/status", headers={"X-UI-Token": "secret-token"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["worldCount"], 1)
+        status, _, raw = self.req("GET", "/api/worlds", headers={"X-UI-Token": "secret-token"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["worlds"][0]["sizeBytes"], 5)
+
+    def test_storage_reports_filesystem_usage(self):
+        status, _, raw = self.req("GET", "/api/status", headers={"X-UI-Token": "secret-token"})
+        self.assertEqual(status, 200)
+        for disk in json.loads(raw)["storage"].values():
+            self.assertGreater(disk["totalBytes"], 0)
+            self.assertGreaterEqual(disk["freeBytes"], 0)
+            self.assertLessEqual(disk["freeBytes"], disk["totalBytes"])
+        self.assertEqual(
+            self.ui.get_disk_usage(self.root / "not-created" / "yet")["totalBytes"],
+            self.ui.get_disk_usage(self.root)["totalBytes"],
+        )
+
+    def test_manager_timeout_runs_cleanup_and_returns_error(self):
+        self.mock_manager.write_text(
+            "#!/usr/bin/env bash\n"
+            "trap 'echo cleaned; exit 143' TERM\n"
+            "sleep 30\n",
+            encoding="utf-8",
+        )
+        code, out, err = self.ui.run_manager(["backup"], timeout=0.2)
+        self.assertEqual(code, 124)
+        self.assertIn("cleaned", out)
+        self.assertIn("timed out", err)
+
+    def test_manager_failure_returns_error_status(self):
+        self.mock_manager.write_text("#!/usr/bin/env bash\necho failed >&2\nexit 1\n", encoding="utf-8")
+        status, _, raw = self.req("GET", "/api/status", headers={"X-UI-Token": "secret-token"})
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(raw)["error"], "failed")
+
+    def test_non_ascii_token_does_not_crash_handler(self):
+        status, _, _ = self.req("GET", "/api/status", headers={"X-UI-Token": "é"})
+        self.assertEqual(status, 401)
+
     def test_mods_and_backups_listing(self):
         hdr = {"X-UI-Token": "secret-token"}
         status, _, raw = self.req("GET", "/api/mods", headers=hdr)

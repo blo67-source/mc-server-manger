@@ -9,13 +9,13 @@ A lightweight Bash + zero-dependency Web UI manager for self-hosted **Fabric** M
 - **Multi-loader & Pumpkin setup**: Install or update **Fabric**, **Quilt**, **Paper**, **Folia**, **Purpur**, **Vanilla**, **Forge**, **NeoForge**, or **Pumpkin** (native Rust binary, no Java required) from CLI (`loaders`, `install <type>`, `fabric-install`, `update-jar`) or the Web UI
 - **Mod management**: List, upload/add, enable, disable, and remove `.jar` mods in `${MC_DIR}/mods` from CLI or Web UI
 - **Zero-dependency Web UI** (`scripts/mc-ui.py`): Dark, responsive browser dashboard powered by Python 3's standard library — live status & resource stats, console log viewer with filtering & command history, mod drag-and-drop uploads, backups & restore, and multi-loader Server Setup
-- **Safe operations**: Exact `screen` session matching, timeout-aware graceful shutdown, live-safe backups (`save-off` / `save-all flush` / `save-on`), atomic archive writes, retention pruning, JSON-escaped webhooks, optional `UI_TOKEN` auth, and `systemd` unit generation
+- **Safe operations**: Exact `screen` session matching, timeout-aware graceful shutdown, live-safe backups (`save-off` / `save-all flush` / `save-on`), collision-safe archive writes, backup/restore locking, retention pruning, JSON-escaped webhooks, optional `UI_TOKEN` auth, and `systemd` unit generation
 
 ## Requirements
 
 - Linux with Bash 4+ and Python 3.9+
 - `java` (not required for **Pumpkin**) and `screen`
-- `tar`, `find`, `sort`, `pgrep`, `ps`
+- `tar`, `find`, `sort`, `pgrep`, `ps`, `flock` (util-linux, for backup/restore)
 - Optional: `curl` (downloads, webhooks, mod URLs), `sha256sum` & `unzip` (archive verification), `systemctl` (`install-service`)
 
 ## Quick Start
@@ -82,7 +82,7 @@ Start the dashboard with:
 By default, it binds to `127.0.0.1:8080`. If you expose it beyond localhost (preferably behind an HTTPS reverse proxy), set `UI_TOKEN` in `.env` — all `/api/*` endpoints enforce constant-time `X-UI-Token` verification.
 
 Dashboard sections:
-- **Console & Stats**: Start/Stop/Restart/Backup buttons, active Loader & World cards, CPU/RAM/RSS/uptime tiles, log viewer with filter & auto-refresh, and command bar with arrow-key history.
+- **Console & Stats**: Start/Stop/Restart/Backup buttons, active Loader & World cards, CPU/RAM/RSS/uptime tiles, server and backup filesystem free-space meters (low-space warning at 90% used), log viewer with filter & auto-refresh, and command bar with arrow-key history.
 - **Worlds**: View available worlds, switch active `level-name`, or create a new world with an optional seed.
 - **Mods**: Drag-and-drop `.jar` upload, install-from-URL, enable/disable toggle, and removal.
 - **Backups**: Create backups, view archive sizes/timestamps, and restore when stopped.
@@ -126,6 +126,17 @@ sudo ./scripts/mc-manager.sh install-service
 sudo systemctl start mc-server
 sudo systemctl status mc-server
 ```
+
+### Backup reliability
+
+Backup and restore commands are mutually exclusive for a configured backup directory.
+Backups use unique filenames and are published only after archive creation and an
+attempt to resume automatic world saving. If pausing or flushing fails, the
+operation aborts and attempts to send `save-on` before exiting. Live backups
+remain best-effort: screen sends console commands without confirming completion
+inside Minecraft. Stop the server for the strongest consistency guarantee.
+Restore overlays files from the archive; it does not remove newer files that
+are absent from the archive. Keep an independent backup of important worlds.
 
 ### Scheduled Backups (cron)
 
