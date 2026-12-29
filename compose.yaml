@@ -1,0 +1,25 @@
+services:
+  manager:
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      MC_DIR: /data/server
+      BACKUP_DIR: /data/backups
+      UI_HOST: 0.0.0.0
+      UI_PORT: '8080'
+      UI_TOKEN: ${UI_TOKEN:?Set a strong UI_TOKEN in the environment}
+      SCREEN_NAME: mc-server
+    ports:
+      - '127.0.0.1:8080:8080'
+      - '25565:25565/tcp'
+    volumes:
+      - minecraft-data:/data/server
+      - minecraft-backups:/data/backups
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  minecraft-data:
+  minecraft-backups:
