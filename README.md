@@ -82,10 +82,13 @@ Start the dashboard with:
 By default, it binds to `127.0.0.1:8080`. If you expose it beyond localhost (preferably behind an HTTPS reverse proxy), set `UI_TOKEN` in `.env` — all `/api/*` endpoints enforce constant-time `X-UI-Token` verification.
 
 Dashboard sections:
-- **Console & Stats**: Start/Stop/Restart/Backup buttons, CPU/RAM/RSS/uptime tiles, log viewer with filter & auto-refresh, and command bar with arrow-key history.
+- **Console & Stats**: Start/Stop/Restart/Backup buttons, active Loader & World cards, CPU/RAM/RSS/uptime tiles, log viewer with filter & auto-refresh, and command bar with arrow-key history.
+- **Worlds**: View available worlds, switch active `level-name`, or create a new world with an optional seed.
 - **Mods**: Drag-and-drop `.jar` upload, install-from-URL, enable/disable toggle, and removal.
 - **Backups**: Create backups, view archive sizes/timestamps, and restore when stopped.
-- **Fabric Setup**: Pick Minecraft, Fabric Loader, and Installer versions from `meta.fabricmc.net` and install/update in one click.
+- **Server Setup**: Switch between already-installed loaders anytime without deleting old ones, or install/update Fabric, Quilt, Paper, Folia, Purpur, Vanilla, Forge, NeoForge, or Pumpkin.
+- **Settings & RAM**: Edit `MIN_RAM`, `MAX_RAM`, JVM flags, backup/timeout options, webhooks, and `server.properties` directly from the browser.
+- **Manager CLI**: Run `mc-manager.sh` commands directly from the Web UI with quick-action buttons and command history.
 
 ## Configuration
 

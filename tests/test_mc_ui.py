@@ -374,6 +374,78 @@ class TestMcUi(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("mock:switch pumpkin", json.loads(raw)["output"])
 
+    def test_settings_ram_and_web_cli(self):
+        hdr = {"X-UI-Token": "secret-token", "Content-Type": "application/json"}
+        cfg_file = self.root / ".env"
+
+        with mock.patch.dict(os.environ, {"CONFIG_FILE": str(cfg_file)}):
+            status, _, raw = self.req("GET", "/api/settings", headers=hdr)
+            self.assertEqual(status, 200)
+            sdata = json.loads(raw)
+            self.assertIn("MIN_RAM", sdata["env"])
+            self.assertIn("motd", sdata["properties"])
+
+            # Reject invalid RAM format
+            status, _, _ = self.req(
+                "POST",
+                "/api/settings/env",
+                body=json.dumps({"MIN_RAM": "4XB"}).encode("utf-8"),
+                headers=hdr,
+            )
+            self.assertEqual(status, 400)
+
+            # Save valid RAM & backup settings
+            status, _, raw = self.req(
+                "POST",
+                "/api/settings/env",
+                body=json.dumps({"MIN_RAM": "3g", "MAX_RAM": "6G", "KEEP_BACKUPS": "10"}).encode("utf-8"),
+                headers=hdr,
+            )
+            self.assertEqual(status, 200)
+            saved_env = json.loads(raw)["env"]
+            self.assertEqual(saved_env["MIN_RAM"], "3G")
+            self.assertEqual(saved_env["MAX_RAM"], "6G")
+            self.assertIn("MAX_RAM=6G", cfg_file.read_text(encoding="utf-8"))
+
+            # Save server.properties
+            status, _, _ = self.req(
+                "POST",
+                "/api/settings/properties",
+                body=json.dumps({"difficulty": "invalid"}).encode("utf-8"),
+                headers=hdr,
+            )
+            self.assertEqual(status, 400)
+
+            status, _, raw = self.req(
+                "POST",
+                "/api/settings/properties",
+                body=json.dumps({"motd": "My Cool Server", "max-players": "30", "difficulty": "hard"}).encode("utf-8"),
+                headers=hdr,
+            )
+            self.assertEqual(status, 200)
+            props_text = (self.mc_dir / "server.properties").read_text(encoding="utf-8")
+            self.assertIn("motd=My Cool Server", props_text)
+            self.assertIn("difficulty=hard", props_text)
+
+        # Web CLI: reject disallowed command
+        status, _, _ = self.req(
+            "POST",
+            "/api/cli",
+            body=json.dumps({"command": "install-service"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 400)
+
+        # Web CLI: allow valid command (with optional script prefix)
+        status, _, raw = self.req(
+            "POST",
+            "/api/cli",
+            body=json.dumps({"command": "./scripts/mc-manager.sh loaders installed"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:loaders installed", json.loads(raw)["output"])
+
 
 if __name__ == "__main__":
     unittest.main()

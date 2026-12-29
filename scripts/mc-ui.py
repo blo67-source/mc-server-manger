@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import urllib.error
@@ -23,6 +24,7 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MiB
 MAX_JSON_BYTES = 256 * 1024  # 256 KiB
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
 MANAGER_SCRIPT = Path(
     os.environ.get("MC_MANAGER_SCRIPT", str(SCRIPT_DIR / "mc-manager.sh"))
 ).resolve()
@@ -55,9 +57,33 @@ SUPPORTED_LOADERS: list[dict[str, str]] = [
 ]
 SUPPORTED_LOADER_IDS = {item["id"] for item in SUPPORTED_LOADERS}
 
+ALLOWED_CLI_COMMANDS = {
+    "start",
+    "stop",
+    "restart",
+    "status",
+    "stats",
+    "cmd",
+    "logs",
+    "backup",
+    "backups",
+    "restore",
+    "loaders",
+    "install",
+    "switch",
+    "fabric-install",
+    "update-jar",
+    "world",
+    "worlds",
+    "mods",
+    "help",
+}
+
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._+-][A-Za-z0-9._+ -]*$")
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+RAM_RE = re.compile(r"^[1-9][0-9]*[GMK]$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def read_active_server_state() -> tuple[str, str]:
@@ -336,6 +362,245 @@ def list_worlds() -> list[dict[str, Any]]:
             }
         )
     return worlds
+
+
+EDITABLE_ENV_KEYS = (
+    "MIN_RAM",
+    "MAX_RAM",
+    "EXTRA_JVM_FLAGS",
+    "MC_VERSION",
+    "FABRIC_LOADER_VERSION",
+    "FABRIC_INSTALLER_VERSION",
+    "SCREEN_NAME",
+    "KEEP_BACKUPS",
+    "STOP_TIMEOUT",
+    "START_WAIT",
+    "BACKUP_ON_RESTART",
+    "WEBHOOK_URL",
+    "JAR_DOWNLOAD_URL",
+    "JAR_SHA256",
+)
+
+EDITABLE_PROPS_KEYS = (
+    "motd",
+    "max-players",
+    "difficulty",
+    "gamemode",
+    "pvp",
+    "online-mode",
+    "view-distance",
+    "simulation-distance",
+    "white-list",
+    "server-port",
+)
+
+
+def get_config_file_path() -> Path:
+    cfg = os.environ.get("CONFIG_FILE", "").strip()
+    return Path(cfg) if cfg else (REPO_ROOT / ".env")
+
+
+def load_env_settings() -> dict[str, str]:
+    defaults: dict[str, str] = {
+        "MIN_RAM": MIN_RAM,
+        "MAX_RAM": MAX_RAM,
+        "EXTRA_JVM_FLAGS": os.environ.get("EXTRA_JVM_FLAGS", ""),
+        "MC_VERSION": MC_VERSION,
+        "FABRIC_LOADER_VERSION": FABRIC_LOADER_VERSION,
+        "FABRIC_INSTALLER_VERSION": FABRIC_INSTALLER_VERSION,
+        "SCREEN_NAME": SCREEN_NAME,
+        "KEEP_BACKUPS": os.environ.get("KEEP_BACKUPS", "7"),
+        "STOP_TIMEOUT": os.environ.get("STOP_TIMEOUT", "30"),
+        "START_WAIT": os.environ.get("START_WAIT", "2"),
+        "BACKUP_ON_RESTART": os.environ.get("BACKUP_ON_RESTART", "true"),
+        "WEBHOOK_URL": os.environ.get("WEBHOOK_URL", ""),
+        "JAR_DOWNLOAD_URL": os.environ.get("JAR_DOWNLOAD_URL", ""),
+        "JAR_SHA256": os.environ.get("JAR_SHA256", ""),
+    }
+    cfg_path = get_config_file_path()
+    if cfg_path.is_file():
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            if k in defaults:
+                defaults[k] = v
+    return defaults
+
+
+def validate_and_normalize_env(data: dict[str, Any]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key in EDITABLE_ENV_KEYS:
+        if key not in data:
+            continue
+        val = str(data[key]).strip()
+        if CONTROL_CHARS_RE.search(val):
+            raise ValueError(f"{key} must not contain control characters or newlines")
+        if key in ("MIN_RAM", "MAX_RAM"):
+            val = val.upper()
+            if not RAM_RE.match(val):
+                raise ValueError(f"{key} must be like 512M, 2G, or 8G (got '{val}')")
+        elif key in ("KEEP_BACKUPS", "STOP_TIMEOUT", "START_WAIT"):
+            if not val.isdigit():
+                raise ValueError(f"{key} must be a non-negative integer")
+        elif key == "BACKUP_ON_RESTART":
+            low = val.lower()
+            if low not in ("true", "false"):
+                raise ValueError("BACKUP_ON_RESTART must be 'true' or 'false'")
+            val = low
+        elif key == "SCREEN_NAME":
+            if not is_safe_filename(val):
+                raise ValueError("Invalid SCREEN_NAME")
+        elif key in ("MC_VERSION", "FABRIC_LOADER_VERSION", "FABRIC_INSTALLER_VERSION"):
+            if not SAFE_VERSION_RE.match(val):
+                raise ValueError(f"Invalid {key}")
+        elif key in ("WEBHOOK_URL", "JAR_DOWNLOAD_URL"):
+            if val and not (val.startswith("http://") or val.startswith("https://")):
+                raise ValueError(f"{key} must start with http:// or https://")
+        elif key == "JAR_SHA256":
+            if val and not SHA256_RE.match(val):
+                raise ValueError("JAR_SHA256 must be a 64-character hex digest")
+        cleaned[key] = val
+    return cleaned
+
+
+def save_env_settings(updates: dict[str, str]) -> dict[str, str]:
+    global MIN_RAM, MAX_RAM, SCREEN_NAME, MC_VERSION, FABRIC_LOADER_VERSION, FABRIC_INSTALLER_VERSION
+    cfg_path = get_config_file_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines() if cfg_path.is_file() else []
+    remaining = dict(updates)
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            out.append(line)
+            continue
+        k, _ = line.split("=", 1)
+        k_clean = k.strip()
+        if k_clean in remaining:
+            val = remaining.pop(k_clean)
+            formatted = f'"{val}"' if (" " in val or "\t" in val) else val
+            out.append(f"{k_clean}={formatted}")
+        else:
+            out.append(line)
+    for k_clean, val in remaining.items():
+        formatted = f'"{val}"' if (" " in val or "\t" in val) else val
+        out.append(f"{k_clean}={formatted}")
+    cfg_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    for k_clean, val in updates.items():
+        os.environ[k_clean] = val
+    if "MIN_RAM" in updates:
+        MIN_RAM = updates["MIN_RAM"]
+    if "MAX_RAM" in updates:
+        MAX_RAM = updates["MAX_RAM"]
+    if "SCREEN_NAME" in updates:
+        SCREEN_NAME = updates["SCREEN_NAME"]
+    if "MC_VERSION" in updates:
+        MC_VERSION = updates["MC_VERSION"]
+    if "FABRIC_LOADER_VERSION" in updates:
+        FABRIC_LOADER_VERSION = updates["FABRIC_LOADER_VERSION"]
+    if "FABRIC_INSTALLER_VERSION" in updates:
+        FABRIC_INSTALLER_VERSION = updates["FABRIC_INSTALLER_VERSION"]
+    return load_env_settings()
+
+
+def load_server_properties() -> dict[str, str]:
+    defaults: dict[str, str] = {
+        "motd": "A Minecraft Server",
+        "max-players": "20",
+        "difficulty": "easy",
+        "gamemode": "survival",
+        "pvp": "true",
+        "online-mode": "true",
+        "view-distance": "10",
+        "simulation-distance": "10",
+        "white-list": "false",
+        "server-port": "25565",
+    }
+    props = MC_DIR / "server.properties"
+    if props.is_file():
+        for raw_line in props.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if raw_line.lstrip().startswith("#") or "=" not in raw_line:
+                continue
+            k, v = raw_line.split("=", 1)
+            k = k.strip()
+            if k in defaults:
+                defaults[k] = v.strip()
+    return defaults
+
+
+def save_server_properties(data: dict[str, Any]) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    for key in EDITABLE_PROPS_KEYS:
+        if key not in data:
+            continue
+        val = str(data[key]).strip()
+        if CONTROL_CHARS_RE.search(val):
+            raise ValueError(f"{key} must not contain control characters or newlines")
+        if key in ("max-players", "view-distance", "simulation-distance", "server-port"):
+            if not val.isdigit():
+                raise ValueError(f"{key} must be a non-negative integer")
+        elif key in ("pvp", "online-mode", "white-list"):
+            low = val.lower()
+            if low not in ("true", "false"):
+                raise ValueError(f"{key} must be 'true' or 'false'")
+            val = low
+        elif key == "difficulty":
+            if val not in ("peaceful", "easy", "normal", "hard"):
+                raise ValueError("difficulty must be peaceful, easy, normal, or hard")
+        elif key == "gamemode":
+            if val not in ("survival", "creative", "adventure", "spectator"):
+                raise ValueError("gamemode must be survival, creative, adventure, or spectator")
+        updates[key] = val
+
+    MC_DIR.mkdir(parents=True, exist_ok=True)
+    props = MC_DIR / "server.properties"
+    lines = props.read_text(encoding="utf-8", errors="ignore").splitlines() if props.is_file() else []
+    remaining = dict(updates)
+    out: list[str] = []
+    for line in lines:
+        if line.lstrip().startswith("#") or "=" not in line:
+            out.append(line)
+            continue
+        k, _ = line.split("=", 1)
+        k_clean = k.strip()
+        if k_clean in remaining:
+            out.append(f"{k_clean}={remaining.pop(k_clean)}")
+        else:
+            out.append(line)
+    for k_clean, val in remaining.items():
+        out.append(f"{k_clean}={val}")
+    props.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return load_server_properties()
+
+
+def parse_cli_command(raw_command: str) -> list[str]:
+    cmd = raw_command.strip()
+    if not cmd or len(cmd) > 500:
+        raise ValueError("Command must be 1-500 characters")
+    if CONTROL_CHARS_RE.search(cmd):
+        raise ValueError("Command must not contain control characters or newlines")
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError as exc:
+        raise ValueError(f"Invalid command syntax: {exc}") from exc
+    if tokens and tokens[0] in ("./scripts/mc-manager.sh", "scripts/mc-manager.sh", "mc-manager.sh"):
+        tokens = tokens[1:]
+    if not tokens:
+        raise ValueError("Command is empty")
+    sub = tokens[0].lower()
+    if sub not in ALLOWED_CLI_COMMANDS:
+        raise ValueError(
+            f"Command '{sub}' is not allowed from the Web UI. Allowed: {', '.join(sorted(ALLOWED_CLI_COMMANDS))}"
+        )
+    return [sub, *tokens[1:]]
 
 
 INDEX_HTML = r"""<!DOCTYPE html>
@@ -809,6 +1074,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="tab" data-tab="mods">Mods <span id="mods-tab-count" class="muted"></span></button>
     <button class="tab" data-tab="backups">Backups <span id="backups-tab-count" class="muted"></span></button>
     <button class="tab" data-tab="fabric">Server Setup</button>
+    <button class="tab" data-tab="settings">Settings &amp; RAM</button>
+    <button class="tab" data-tab="cli">Manager CLI</button>
   </div>
 
   <!-- Overview / Console -->
@@ -995,6 +1262,115 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div id="config-grid" class="kv-grid"></div>
     </div>
   </section>
+
+  <!-- Settings & RAM -->
+  <section id="panel-settings" class="panel">
+    <div class="card">
+      <div class="card-header">
+        <h2>RAM, JVM &amp; Manager Settings (.env)</h2>
+        <button class="small" onclick="loadSettings()">Reload</button>
+      </div>
+      <form onsubmit="saveEnvSettings(event)">
+        <div class="form-grid">
+          <div class="field"><label for="cfg-MIN_RAM">Min RAM (-Xms)</label><input type="text" id="cfg-MIN_RAM" placeholder="2G" required></div>
+          <div class="field"><label for="cfg-MAX_RAM">Max RAM (-Xmx)</label><input type="text" id="cfg-MAX_RAM" placeholder="4G" required></div>
+          <div class="field"><label for="cfg-EXTRA_JVM_FLAGS">Extra JVM Flags</label><input type="text" id="cfg-EXTRA_JVM_FLAGS" placeholder="Optional flags"></div>
+          <div class="field"><label for="cfg-SCREEN_NAME">Screen Session Name</label><input type="text" id="cfg-SCREEN_NAME" required></div>
+          <div class="field"><label for="cfg-KEEP_BACKUPS">Keep Backups</label><input type="text" id="cfg-KEEP_BACKUPS" required></div>
+          <div class="field">
+            <label for="cfg-BACKUP_ON_RESTART">Backup on Restart</label>
+            <select id="cfg-BACKUP_ON_RESTART"><option value="true">true</option><option value="false">false</option></select>
+          </div>
+          <div class="field"><label for="cfg-STOP_TIMEOUT">Stop Timeout (sec)</label><input type="text" id="cfg-STOP_TIMEOUT" required></div>
+          <div class="field"><label for="cfg-START_WAIT">Start Wait (sec)</label><input type="text" id="cfg-START_WAIT" required></div>
+          <div class="field"><label for="cfg-MC_VERSION">Default MC Version</label><input type="text" id="cfg-MC_VERSION" required></div>
+          <div class="field"><label for="cfg-WEBHOOK_URL">Webhook URL</label><input type="url" id="cfg-WEBHOOK_URL" placeholder="https://..."></div>
+          <div class="field"><label for="cfg-JAR_DOWNLOAD_URL">Custom JAR URL</label><input type="url" id="cfg-JAR_DOWNLOAD_URL" placeholder="Optional override"></div>
+          <div class="field"><label for="cfg-JAR_SHA256">JAR SHA-256</label><input type="text" id="cfg-JAR_SHA256" placeholder="Optional 64-hex"></div>
+        </div>
+        <div class="row">
+          <button type="submit" class="primary">Save Manager Settings</button>
+          <span class="muted" style="font-size:12px;">Changes apply immediately to new starts/restarts.</span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>Minecraft Server Properties (server.properties)</h2>
+        <button class="small" onclick="loadSettings()">Reload</button>
+      </div>
+      <form onsubmit="saveServerProps(event)">
+        <div class="form-grid">
+          <div class="field"><label for="prop-motd">MOTD</label><input type="text" id="prop-motd"></div>
+          <div class="field"><label for="prop-max-players">Max Players</label><input type="text" id="prop-max-players"></div>
+          <div class="field">
+            <label for="prop-difficulty">Difficulty</label>
+            <select id="prop-difficulty">
+              <option value="peaceful">peaceful</option>
+              <option value="easy">easy</option>
+              <option value="normal">normal</option>
+              <option value="hard">hard</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="prop-gamemode">Gamemode</label>
+            <select id="prop-gamemode">
+              <option value="survival">survival</option>
+              <option value="creative">creative</option>
+              <option value="adventure">adventure</option>
+              <option value="spectator">spectator</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="prop-pvp">PvP</label>
+            <select id="prop-pvp"><option value="true">true</option><option value="false">false</option></select>
+          </div>
+          <div class="field">
+            <label for="prop-online-mode">Online Mode</label>
+            <select id="prop-online-mode"><option value="true">true</option><option value="false">false</option></select>
+          </div>
+          <div class="field"><label for="prop-view-distance">View Distance</label><input type="text" id="prop-view-distance"></div>
+          <div class="field"><label for="prop-simulation-distance">Simulation Distance</label><input type="text" id="prop-simulation-distance"></div>
+          <div class="field">
+            <label for="prop-white-list">Whitelist</label>
+            <select id="prop-white-list"><option value="false">false</option><option value="true">true</option></select>
+          </div>
+          <div class="field"><label for="prop-server-port">Server Port</label><input type="text" id="prop-server-port"></div>
+        </div>
+        <div class="row">
+          <button type="submit" class="primary">Save server.properties</button>
+          <span class="muted" style="font-size:12px;">Restart the server for property changes to take effect.</span>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- Manager CLI -->
+  <section id="panel-cli" class="panel">
+    <div class="card">
+      <div class="card-header">
+        <h2>Manager CLI (mc-manager.sh)</h2>
+        <span class="pill info">Direct CLI Control</span>
+      </div>
+      <div class="row" style="margin-bottom:12px;">
+        <button class="small" onclick="runQuickCli('status')">status</button>
+        <button class="small" onclick="runQuickCli('stats')">stats</button>
+        <button class="small" onclick="runQuickCli('loaders')">loaders</button>
+        <button class="small" onclick="runQuickCli('loaders installed')">loaders installed</button>
+        <button class="small" onclick="runQuickCli('world list')">world list</button>
+        <button class="small" onclick="runQuickCli('mods list')">mods list</button>
+        <button class="small" onclick="runQuickCli('backups')">backups</button>
+        <button class="small" onclick="runQuickCli('logs 50')">logs 50</button>
+        <button class="small" onclick="runQuickCli('help')">help</button>
+      </div>
+      <pre id="cli-output" class="console">Ready. Type any mc-manager.sh command below (e.g. "status", "loaders installed", "world list", "install paper latest", "switch pumpkin").</pre>
+      <form class="cmd-bar" onsubmit="runCliCommand(event)">
+        <input type="text" id="cli-input" placeholder="./scripts/mc-manager.sh <command> (e.g. status, switch paper, world use survival)" autocomplete="off">
+        <button type="submit" class="primary">Run</button>
+      </form>
+    </div>
+  </section>
 </main>
 
 <div id="toast"></div>
@@ -1067,6 +1443,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         loadInstalledLoaders();
         loadFabricVersions();
       }
+      if (btn.dataset.tab === "settings") loadSettings();
     });
   });
 
@@ -1562,6 +1939,122 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  const ENV_FIELD_IDS = [
+    "MIN_RAM", "MAX_RAM", "EXTRA_JVM_FLAGS", "SCREEN_NAME", "KEEP_BACKUPS",
+    "BACKUP_ON_RESTART", "STOP_TIMEOUT", "START_WAIT", "MC_VERSION",
+    "WEBHOOK_URL", "JAR_DOWNLOAD_URL", "JAR_SHA256"
+  ];
+  const PROP_FIELD_IDS = [
+    "motd", "max-players", "difficulty", "gamemode", "pvp",
+    "online-mode", "view-distance", "simulation-distance", "white-list", "server-port"
+  ];
+  let cliHistory = [];
+  let cliIndex = -1;
+
+  async function loadSettings() {
+    try {
+      const data = await api("/api/settings");
+      const env = data.env || {};
+      const props = data.properties || {};
+      ENV_FIELD_IDS.forEach(k => {
+        const el = document.getElementById("cfg-" + k);
+        if (el && env[k] !== undefined) el.value = env[k];
+      });
+      PROP_FIELD_IDS.forEach(k => {
+        const el = document.getElementById("prop-" + k);
+        if (el && props[k] !== undefined) el.value = props[k];
+      });
+    } catch (err) {
+      if (err.message !== "Authentication required") showToast(err.message, true);
+    }
+  }
+
+  async function saveEnvSettings(e) {
+    e.preventDefault();
+    const payload = {};
+    ENV_FIELD_IDS.forEach(k => {
+      const el = document.getElementById("cfg-" + k);
+      if (el) payload[k] = el.value.trim();
+    });
+    try {
+      const data = await api("/api/settings/env", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast(data.output || "Settings saved");
+      await loadStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function saveServerProps(e) {
+    e.preventDefault();
+    const payload = {};
+    PROP_FIELD_IDS.forEach(k => {
+      const el = document.getElementById("prop-" + k);
+      if (el) payload[k] = el.value.trim();
+    });
+    try {
+      const data = await api("/api/settings/properties", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast(data.output || "Saved server.properties");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function executeCli(command) {
+    const out = document.getElementById("cli-output");
+    out.textContent = `$ ./scripts/mc-manager.sh ${command}\nRunning...`;
+    try {
+      const data = await api("/api/cli", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command }),
+      });
+      out.textContent = `$ ./scripts/mc-manager.sh ${command}\n\n${data.output || "(no output)"}`;
+      out.scrollTop = out.scrollHeight;
+      if (!data.ok) showToast(`Command exited with code ${data.exitCode}`, true);
+      await loadStatus();
+    } catch (err) {
+      out.textContent = `$ ./scripts/mc-manager.sh ${command}\n\nError: ${err.message}`;
+      showToast(err.message, true);
+    }
+  }
+
+  function runQuickCli(command) {
+    document.getElementById("cli-input").value = command;
+    executeCli(command);
+  }
+
+  async function runCliCommand(e) {
+    e.preventDefault();
+    const input = document.getElementById("cli-input");
+    const cmd = input.value.trim();
+    if (!cmd) return;
+    cliHistory.unshift(cmd);
+    cliIndex = -1;
+    input.value = "";
+    await executeCli(cmd);
+  }
+
+  document.getElementById("cli-input").addEventListener("keydown", e => {
+    if (e.key === "ArrowUp" && cliHistory.length) {
+      e.preventDefault();
+      cliIndex = Math.min(cliIndex + 1, cliHistory.length - 1);
+      e.target.value = cliHistory[cliIndex];
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      cliIndex = Math.max(cliIndex - 1, -1);
+      e.target.value = cliIndex >= 0 ? cliHistory[cliIndex] : "";
+    }
+  });
+
   document.addEventListener("click", e => {
     const btn = e.target.closest("button[data-action]");
     if (!btn) return;
@@ -1775,6 +2268,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, versions)
             except (urllib.error.URLError, TimeoutError, ValueError) as exc:
                 self._send_json(502, {"error": f"Fabric Meta API error: {exc}"})
+            return
+
+        if path == "/api/settings":
+            self._send_json(200, {"env": load_env_settings(), "properties": load_server_properties()})
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -2008,6 +2505,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
             code, out, err = run_manager(args, timeout=15)
             combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
             self._send_json(200 if code == 0 else 400, {"ok": code == 0, "output": combined})
+            return
+
+        if path == "/api/settings/env":
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                updates = validate_and_normalize_env(body)
+                if not updates:
+                    raise ValueError("No valid settings provided")
+                saved = save_env_settings(updates)
+            except (ValueError, OSError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "env": saved, "output": "Settings saved to .env"})
+            return
+
+        if path == "/api/settings/properties":
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                saved = save_server_properties(body)
+            except (ValueError, OSError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "properties": saved, "output": "Saved server.properties"})
+            return
+
+        if path == "/api/cli":
+            body = self._read_json()
+            if body is None:
+                return
+            raw_cmd = str(body.get("command", ""))
+            try:
+                tokens = parse_cli_command(raw_cmd)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            timeout = 300 if tokens[0] in ("install", "fabric-install", "update-jar", "backup", "restore", "restart") else 60
+            code, out, err = run_manager(tokens, timeout=timeout)
+            combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
+            self._send_json(200, {"ok": code == 0, "exitCode": code, "output": combined or f"(exited with code {code})"})
             return
 
         self._send_json(404, {"error": "Not found"})
