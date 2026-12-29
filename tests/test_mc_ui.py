@@ -313,6 +313,67 @@ class TestMcUi(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("mock:install neoforge 26.3 26.3.0.119", json.loads(raw)["output"])
 
+    def test_worlds_and_loader_switching(self):
+        hdr = {"X-UI-Token": "secret-token", "Content-Type": "application/json"}
+
+        # Create a world folder with level.dat and server.properties
+        world_dir = self.mc_dir / "survival_s2"
+        world_dir.mkdir(parents=True)
+        (world_dir / "level.dat").write_bytes(b"nbt")
+        (self.mc_dir / "server.properties").write_text("level-name=survival_s2\n", encoding="utf-8")
+
+        status, _, raw = self.req("GET", "/api/worlds", headers=hdr)
+        self.assertEqual(status, 200)
+        wdata = json.loads(raw)
+        self.assertEqual(wdata["activeWorld"], "survival_s2")
+        self.assertTrue(any(w["name"] == "survival_s2" and w["active"] for w in wdata["worlds"]))
+
+        # Reject invalid world name
+        status, _, _ = self.req(
+            "POST",
+            "/api/worlds/use",
+            body=json.dumps({"name": "../bad"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 400)
+
+        # Use and create world invoke manager script
+        status, _, raw = self.req(
+            "POST",
+            "/api/worlds/use",
+            body=json.dumps({"name": "survival_s2"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:world use survival_s2", json.loads(raw)["output"])
+
+        status, _, raw = self.req(
+            "POST",
+            "/api/worlds/create",
+            body=json.dumps({"name": "skyblock", "seed": "42"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:world create skyblock 42", json.loads(raw)["output"])
+
+        # Switch loader
+        status, _, _ = self.req(
+            "POST",
+            "/api/loaders/switch",
+            body=json.dumps({"type": "badloader"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 400)
+
+        status, _, raw = self.req(
+            "POST",
+            "/api/loaders/switch",
+            body=json.dumps({"type": "pumpkin"}).encode("utf-8"),
+            headers=hdr,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("mock:switch pumpkin", json.loads(raw)["output"])
+
 
 if __name__ == "__main__":
     unittest.main()

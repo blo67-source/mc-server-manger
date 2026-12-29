@@ -228,70 +228,200 @@ def get_eula_status() -> str:
     return "unknown"
 
 
+def list_installed_loaders() -> list[dict[str, Any]]:
+    active_type, _ = read_active_server_state()
+    loaders_dir = MC_DIR / ".loaders"
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if loaders_dir.is_dir():
+        for entry in sorted(loaders_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_file():
+                continue
+            meta: dict[str, str] = {}
+            for raw_line in entry.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in raw_line:
+                    k, v = raw_line.split("=", 1)
+                    meta[k.strip()] = v.strip()
+            ltype = meta.get("SERVER_TYPE", entry.name)
+            lentry = meta.get("SERVER_ENTRY", "")
+            if not ltype or not lentry:
+                continue
+            if not (MC_DIR / lentry).exists():
+                continue
+            seen.add(ltype)
+            items.append(
+                {
+                    "type": ltype,
+                    "entry": lentry,
+                    "version": meta.get("LOADER_VERSION", "installed"),
+                    "installedAt": meta.get("INSTALLED_AT", ""),
+                    "active": ltype == active_type,
+                }
+            )
+    # Auto-detect common loaders on disk even if installed before .loaders/ existed
+    fallback_candidates = [
+        ("fabric", SERVER_JAR),
+        ("quilt", "quilt-server-launch.jar"),
+        ("paper", "paper-server.jar"),
+        ("folia", "folia-server.jar"),
+        ("purpur", "purpur-server.jar"),
+        ("vanilla", "vanilla-server.jar"),
+        ("pumpkin", PUMPKIN_BINARY),
+    ]
+    for ltype, lentry in fallback_candidates:
+        if ltype in seen:
+            continue
+        p = MC_DIR / lentry
+        if p.is_file():
+            items.append(
+                {
+                    "type": ltype,
+                    "entry": lentry,
+                    "version": "detected",
+                    "installedAt": "",
+                    "active": ltype == active_type,
+                }
+            )
+    return items
+
+
+def get_active_world() -> str:
+    props = MC_DIR / "server.properties"
+    if props.is_file():
+        for raw_line in props.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if raw_line.lstrip().startswith("#") or "=" not in raw_line:
+                continue
+            k, v = raw_line.split("=", 1)
+            if k.strip() == "level-name" and v.strip():
+                return v.strip()
+    return "world"
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, _, files in os.walk(path):
+            for fname in files:
+                try:
+                    total += (Path(root) / fname).stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
+def list_worlds() -> list[dict[str, Any]]:
+    if not MC_DIR.is_dir():
+        return []
+    active = get_active_world()
+    skip_dirs = {"logs", "mods", "plugins", "config", "libraries", "versions", "crash-reports", "cache"}
+    worlds: list[dict[str, Any]] = []
+    for entry in sorted(MC_DIR.iterdir(), key=lambda p: p.name.lower()):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name in skip_dirs:
+            continue
+        has_level_dat = (entry / "level.dat").is_file()
+        if not has_level_dat and entry.name != active:
+            continue
+        size_bytes = _dir_size_bytes(entry)
+        st = entry.stat()
+        worlds.append(
+            {
+                "name": entry.name,
+                "active": entry.name == active,
+                "hasLevelDat": has_level_dat,
+                "sizeBytes": size_bytes,
+                "size": format_size(size_bytes),
+                "modified": dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+            }
+        )
+    return worlds
+
+
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fabric Minecraft Server Manager</title>
+<title>Fabric MC Manager</title>
 <style>
   :root {
-    --bg: #0c1117;
-    --surface: #141b24;
-    --surface-2: #1b2430;
-    --border: #263242;
-    --text: #e6edf3;
-    --muted: #8b9bb0;
+    --bg: #080c12;
+    --surface: rgba(17, 24, 36, 0.88);
+    --surface-solid: #111824;
+    --surface-2: #182232;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.26);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
     --accent: #22c55e;
+    --accent-2: #10b981;
     --accent-dim: rgba(34, 197, 94, 0.14);
     --danger: #ef4444;
     --danger-dim: rgba(239, 68, 68, 0.14);
     --warn: #f59e0b;
     --warn-dim: rgba(245, 158, 11, 0.14);
     --info: #38bdf8;
-    --radius: 12px;
+    --info-dim: rgba(56, 189, 248, 0.14);
+    --radius: 14px;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    background: var(--bg);
+    background:
+      radial-gradient(900px 420px at 12% -8%, rgba(34, 197, 94, 0.12), transparent 60%),
+      radial-gradient(760px 380px at 90% -10%, rgba(56, 189, 248, 0.10), transparent 60%),
+      var(--bg);
     color: var(--text);
     font-family: var(--sans);
     min-height: 100vh;
+    line-height: 1.45;
   }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.22); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.36); }
+
   header {
-    background: var(--surface);
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(10, 15, 23, 0.82);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border);
     padding: 14px 24px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 14px;
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 13px;
   }
   .logo {
-    width: 34px;
-    height: 34px;
-    border-radius: 8px;
-    background: linear-gradient(135deg, #22c55e, #15803d);
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #22c55e, #059669);
     display: grid;
     place-items: center;
     font-weight: 800;
     font-size: 16px;
-    color: #052e16;
-    box-shadow: 0 2px 12px rgba(34, 197, 94, 0.25);
+    color: #032210;
+    box-shadow: 0 4px 18px rgba(34, 197, 94, 0.32), inset 0 1px 0 rgba(255,255,255,0.35);
   }
   .brand h1 {
     margin: 0;
     font-size: 16px;
-    font-weight: 650;
+    font-weight: 700;
+    letter-spacing: -0.01em;
   }
   .brand span {
     font-size: 12px;
@@ -306,8 +436,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 11px;
+    gap: 7px;
+    padding: 5px 12px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 600;
@@ -318,17 +448,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill.running {
     color: #4ade80;
     background: var(--accent-dim);
-    border-color: rgba(34, 197, 94, 0.35);
+    border-color: rgba(34, 197, 94, 0.38);
   }
   .pill.stopped {
-    color: #f87171;
+    color: #fca5a5;
     background: var(--danger-dim);
     border-color: rgba(239, 68, 68, 0.35);
   }
   .pill.warn {
-    color: #fbbf24;
+    color: #fcd34d;
     background: var(--warn-dim);
     border-color: rgba(245, 158, 11, 0.35);
+  }
+  .pill.info {
+    color: #7dd3fc;
+    background: var(--info-dim);
+    border-color: rgba(56, 189, 248, 0.35);
   }
   .dot {
     width: 8px;
@@ -336,58 +471,82 @@ INDEX_HTML = r"""<!DOCTYPE html>
     border-radius: 50%;
     background: currentColor;
   }
+  .pill.running .dot {
+    box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.6);
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.55); }
+    70% { box-shadow: 0 0 0 7px rgba(74, 222, 128, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); }
+  }
   button, .btn {
     font-family: inherit;
     font-size: 13px;
     font-weight: 600;
     padding: 8px 14px;
-    border-radius: 8px;
+    border-radius: 9px;
     border: 1px solid var(--border);
     background: var(--surface-2);
     color: var(--text);
     cursor: pointer;
-    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
   }
-  button:hover:not(:disabled) { border-color: #3b4d63; background: #222d3c; }
+  button:hover:not(:disabled) { border-color: var(--border-strong); background: #202d42; }
+  button:active:not(:disabled) { transform: translateY(1px); }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #052e16;
+    background: linear-gradient(135deg, #22c55e, #16a34a);
+    border-color: rgba(34, 197, 94, 0.6);
+    color: #032210;
+    box-shadow: 0 4px 14px rgba(34, 197, 94, 0.22);
   }
-  button.primary:hover:not(:disabled) { background: #16a34a; border-color: #16a34a; }
+  button.primary:hover:not(:disabled) {
+    background: linear-gradient(135deg, #4ade80, #22c55e);
+    border-color: #4ade80;
+  }
   button.danger {
     background: var(--danger-dim);
-    border-color: rgba(239, 68, 68, 0.4);
+    border-color: rgba(239, 68, 68, 0.38);
     color: #fca5a5;
   }
-  button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.25); }
-  button.small { padding: 5px 10px; font-size: 12px; }
+  button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.24); }
+  button.small { padding: 5px 11px; font-size: 12px; border-radius: 7px; }
+
   main {
-    max-width: 1180px;
+    max-width: 1220px;
     margin: 0 auto;
-    padding: 20px 24px 48px;
+    padding: 22px 24px 56px;
   }
   .tabs {
-    display: flex;
+    display: inline-flex;
+    flex-wrap: wrap;
     gap: 6px;
-    border-bottom: 1px solid var(--border);
+    padding: 5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
     margin-bottom: 20px;
-    overflow-x: auto;
   }
   .tab {
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-    padding: 10px 16px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 8px 15px;
     color: var(--muted);
-    font-size: 14px;
+    font-size: 13.5px;
+    font-weight: 600;
   }
-  .tab:hover { color: var(--text); background: none; border-bottom-color: var(--border); }
-  .tab.active { color: #4ade80; border-bottom-color: var(--accent); }
-  .panel { display: none; }
+  .tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); border-color: transparent; }
+  .tab.active {
+    color: #86efac;
+    background: var(--accent-dim);
+    border-color: rgba(34, 197, 94, 0.32);
+  }
+  .panel { display: none; animation: fadeIn 0.16s ease; }
   .panel.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+
   .stats-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -399,25 +558,40 @@ INDEX_HTML = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 14px 16px;
+    box-shadow: var(--shadow);
+    position: relative;
+    overflow: hidden;
+  }
+  .stat-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 2px;
+    background: linear-gradient(90deg, rgba(34, 197, 94, 0.55), rgba(56, 189, 248, 0.45));
+    opacity: 0.7;
   }
   .stat-card .label {
     font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.07em;
     color: var(--muted);
     margin-bottom: 6px;
   }
   .stat-card .value {
-    font-size: 20px;
+    font-size: 18px;
     font-weight: 700;
     font-family: var(--mono);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 18px;
+    padding: 20px;
     margin-bottom: 18px;
+    box-shadow: var(--shadow);
   }
   .card-header {
     display: flex;
@@ -430,7 +604,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .card-header h2 {
     margin: 0;
     font-size: 15px;
-    font-weight: 650;
+    font-weight: 700;
+    letter-spacing: -0.01em;
   }
   .row {
     display: flex;
@@ -439,29 +614,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
     align-items: center;
   }
   input[type="text"], input[type="url"], input[type="password"], select {
-    background: var(--bg);
+    background: rgba(8, 12, 18, 0.85);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 9px;
     color: var(--text);
-    padding: 8px 11px;
+    padding: 9px 12px;
     font-family: inherit;
     font-size: 13px;
+    transition: border-color 0.15s, box-shadow 0.15s;
   }
   input:focus, select:focus {
     outline: none;
     border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.14);
   }
   pre.console {
-    background: #070a0f;
+    background: #05080d;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 14px;
     margin: 0;
     height: 410px;
     overflow: auto;
     font-family: var(--mono);
     font-size: 12.5px;
-    line-height: 1.5;
+    line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-word;
     color: #cbd5e1;
@@ -482,15 +659,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   th, td {
     text-align: left;
-    padding: 10px 12px;
+    padding: 11px 12px;
     border-bottom: 1px solid var(--border);
   }
   th {
     color: var(--muted);
     font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.06em;
   }
+  tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
   tr:last-child td { border-bottom: none; }
   .mono { font-family: var(--mono); }
   .muted { color: var(--muted); }
@@ -501,9 +679,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     font-size: 13px;
   }
   .dropzone {
-    border: 2px dashed var(--border);
+    border: 2px dashed var(--border-strong);
     border-radius: var(--radius);
-    padding: 20px;
+    padding: 24px;
     text-align: center;
     color: var(--muted);
     cursor: pointer;
@@ -526,6 +704,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     font-size: 12px;
     color: var(--muted);
     margin-bottom: 5px;
+    font-weight: 500;
   }
   .field select, .field input { width: 100%; }
   .kv-grid {
@@ -534,17 +713,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     gap: 10px;
   }
   .kv {
-    background: var(--bg);
+    background: rgba(8, 12, 18, 0.65);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
+    border-radius: 10px;
+    padding: 11px 13px;
   }
-  .kv .k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .kv .k { font-size: 11px; color: var(--muted); margin-bottom: 3px; text-transform: uppercase; letter-spacing: 0.04em; }
   .kv .v { font-size: 12.5px; font-family: var(--mono); word-break: break-all; }
   pre.output {
-    background: #070a0f;
+    background: #05080d;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 12px;
     margin-top: 12px;
     font-family: var(--mono);
@@ -555,24 +734,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   #toast {
     position: fixed;
-    bottom: 20px;
-    right: 20px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
+    bottom: 22px;
+    right: 22px;
+    background: var(--surface-solid);
+    border: 1px solid var(--border-strong);
     padding: 12px 16px;
-    border-radius: 10px;
+    border-radius: 11px;
     font-size: 13px;
-    max-width: 380px;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    max-width: 400px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
     display: none;
     z-index: 50;
   }
-  #toast.ok { border-color: rgba(34,197,94,0.5); color: #86efac; }
-  #toast.err { border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+  #toast.ok { border-color: rgba(34, 197, 94, 0.55); color: #86efac; }
+  #toast.err { border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0,0,0,0.7);
+    background: rgba(0, 0, 0, 0.75);
+    backdrop-filter: blur(6px);
     display: none;
     align-items: center;
     justify-content: center;
@@ -580,21 +760,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   .modal-backdrop.open { display: flex; }
   .modal {
-    background: var(--surface);
-    border: 1px solid var(--border);
+    background: var(--surface-solid);
+    border: 1px solid var(--border-strong);
     border-radius: var(--radius);
-    padding: 22px;
+    padding: 24px;
     width: min(400px, 92vw);
+    box-shadow: var(--shadow);
   }
   .modal h3 { margin: 0 0 8px; font-size: 16px; }
   .modal p { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
   .modal input { width: 100%; margin-bottom: 12px; }
   .notice {
     background: var(--warn-dim);
-    border: 1px solid rgba(245, 158, 11, 0.35);
+    border: 1px solid rgba(245, 158, 11, 0.38);
     color: #fcd34d;
-    border-radius: 8px;
-    padding: 10px 14px;
+    border-radius: 10px;
+    padding: 11px 15px;
     font-size: 13px;
     margin-bottom: 16px;
     display: none;
@@ -604,7 +785,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
-    <div class="logo">F</div>
+    <div class="logo">MC</div>
     <div>
       <h1>Fabric MC Manager</h1>
       <span id="subtitle">Connecting...</span>
@@ -624,6 +805,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab active" data-tab="overview">Console &amp; Stats</button>
+    <button class="tab" data-tab="worlds">Worlds <span id="worlds-tab-count" class="muted"></span></button>
     <button class="tab" data-tab="mods">Mods <span id="mods-tab-count" class="muted"></span></button>
     <button class="tab" data-tab="backups">Backups <span id="backups-tab-count" class="muted"></span></button>
     <button class="tab" data-tab="fabric">Server Setup</button>
@@ -632,6 +814,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <!-- Overview / Console -->
   <section id="panel-overview" class="panel active">
     <div class="stats-grid">
+      <div class="stat-card"><div class="label">Loader</div><div class="value" id="stat-loader">—</div></div>
+      <div class="stat-card"><div class="label">World</div><div class="value" id="stat-world">—</div></div>
       <div class="stat-card"><div class="label">CPU</div><div class="value" id="stat-cpu">—</div></div>
       <div class="stat-card"><div class="label">Memory</div><div class="value" id="stat-mem">—</div></div>
       <div class="stat-card"><div class="label">RSS</div><div class="value" id="stat-rss">—</div></div>
@@ -665,11 +849,46 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- Worlds -->
+  <section id="panel-worlds" class="panel">
+    <div class="card">
+      <div class="card-header">
+        <h2>Create or Switch World</h2>
+        <span id="active-world-pill" class="pill info">Active: world</span>
+      </div>
+      <form class="form-grid" onsubmit="createWorld(event)">
+        <div class="field">
+          <label for="new-world-name">World Name</label>
+          <input type="text" id="new-world-name" placeholder="e.g. survival_s2" required>
+        </div>
+        <div class="field">
+          <label for="new-world-seed">Seed (optional)</label>
+          <input type="text" id="new-world-seed" placeholder="Leave empty for random">
+        </div>
+        <div class="field" style="display:flex; align-items:flex-end;">
+          <button type="submit" class="primary" style="width:100%">Create &amp; Activate World</button>
+        </div>
+      </form>
+      <span class="muted" style="font-size:12px;">Stop the server before switching or creating a world. Updates <code>level-name</code> in <code>server.properties</code>.</span>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>Available Worlds</h2>
+        <button class="small" onclick="loadWorlds()">Refresh</button>
+      </div>
+      <table>
+        <thead><tr><th>World Folder</th><th>Status</th><th>Size</th><th>Modified</th><th style="text-align:right">Actions</th></tr></thead>
+        <tbody id="worlds-tbody"><tr><td colspan="5" class="empty">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- Mods -->
   <section id="panel-mods" class="panel">
     <div class="card">
       <div class="card-header">
-        <h2>Install Fabric Mod</h2>
+        <h2>Install Mod</h2>
       </div>
       <div id="mod-dropzone" class="dropzone" onclick="document.getElementById('mod-file').click()">
         Drop a <span class="mono">.jar</span> mod file here, or click to browse
@@ -714,6 +933,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <section id="panel-fabric" class="panel">
     <div class="card">
       <div class="card-header">
+        <h2>Installed Loaders (Switch Anytime)</h2>
+        <button class="small" onclick="loadInstalledLoaders()">Refresh</button>
+      </div>
+      <table>
+        <thead><tr><th>Loader</th><th>Version</th><th>Entry Point</th><th>Status</th><th style="text-align:right">Actions</th></tr></thead>
+        <tbody id="installed-loaders-tbody"><tr><td colspan="5" class="empty">Loading...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
         <h2>Install / Update Server Loader</h2>
         <button class="small" onclick="loadFabricVersions()">Reload Fabric Versions</button>
       </div>
@@ -755,7 +985,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="row">
         <button class="primary" onclick="installServer()">Install / Update Server</button>
-        <span id="loader-hint" class="muted" style="font-size:12px;">Backs up and restarts automatically if the server is running.</span>
+        <span id="loader-hint" class="muted" style="font-size:12px;">Existing loaders are preserved so you can switch back anytime.</span>
       </div>
       <pre id="fabric-output" class="output"></pre>
     </div>
@@ -830,9 +1060,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById("panel-" + btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "worlds") loadWorlds();
       if (btn.dataset.tab === "mods") loadMods();
       if (btn.dataset.tab === "backups") loadBackups();
-      if (btn.dataset.tab === "fabric") loadFabricVersions();
+      if (btn.dataset.tab === "fabric") {
+        loadInstalledLoaders();
+        loadFabricVersions();
+      }
     });
   });
 
@@ -850,17 +1084,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
       pill.className = "pill " + (data.running ? "running" : "stopped");
       pill.innerHTML = `<span class="dot"></span>${data.running ? "RUNNING" : "STOPPED"}`;
       document.getElementById("subtitle").textContent =
-        `${(data.serverType || "fabric").toUpperCase()} • ${data.serverEntry || data.config.serverJar}` +
+        `${(data.serverType || "fabric").toUpperCase()} • ${data.activeWorld || "world"}` +
         (data.serverType === "pumpkin" ? " • Native Rust" : ` • ${data.config.minRam}/${data.config.maxRam}`) +
         (data.session ? ` • ${data.session}` : "");
 
       const p = data.process;
+      document.getElementById("stat-loader").textContent = (data.serverType || "fabric").toUpperCase();
+      document.getElementById("stat-world").textContent = data.activeWorld || "world";
       document.getElementById("stat-cpu").textContent = p ? `${p.cpu}%` : "—";
       document.getElementById("stat-mem").textContent = p ? `${p.mem}%` : "—";
       document.getElementById("stat-rss").textContent = p ? `${Math.round(Number(p.rss) / 1024)} MB` : "—";
       document.getElementById("stat-uptime").textContent = p ? p.elapsed : "—";
       document.getElementById("stat-mods").textContent = `${data.enabledMods}/${data.totalMods}`;
       document.getElementById("stat-backups").textContent = String(data.backupCount);
+      document.getElementById("worlds-tab-count").textContent = `(${data.worldCount ?? 0})`;
       document.getElementById("mods-tab-count").textContent = `(${data.totalMods})`;
       document.getElementById("backups-tab-count").textContent = `(${data.backupCount})`;
 
@@ -1181,6 +1418,122 @@ INDEX_HTML = r"""<!DOCTYPE html>
         : "Backs up and restarts automatically if the server is running.";
   }
 
+  async function loadWorlds() {
+    try {
+      const data = await api("/api/worlds");
+      document.getElementById("active-world-pill").textContent = `Active: ${data.activeWorld || "world"}`;
+      const tbody = document.getElementById("worlds-tbody");
+      if (!data.worlds.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty">No worlds found yet. Create one above or start the server.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = data.worlds.map(w => `
+        <tr>
+          <td class="mono">${esc(w.name)}</td>
+          <td><span class="pill ${w.active ? "running" : "info"}">${w.active ? "Active" : (w.hasLevelDat ? "Ready" : "Empty")}</span></td>
+          <td class="mono muted">${esc(w.size)}</td>
+          <td class="muted">${esc(w.modified)}</td>
+          <td style="text-align:right">
+            ${w.active
+              ? '<span class="muted" style="font-size:12px;">Selected</span>'
+              : `<button class="small primary" data-action="use-world" data-name="${esc(w.name)}">Use World</button>`}
+          </td>
+        </tr>
+      `).join("");
+    } catch (err) {
+      if (err.message !== "Authentication required") showToast(err.message, true);
+    }
+  }
+
+  async function useWorld(name) {
+    if (serverRunning) {
+      showToast("Stop the server before switching worlds.", true);
+      return;
+    }
+    try {
+      const data = await api("/api/worlds/use", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      showToast(data.output || `Active world set to ${name}`);
+      await Promise.all([loadWorlds(), loadStatus()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function createWorld(e) {
+    e.preventDefault();
+    if (serverRunning) {
+      showToast("Stop the server before creating a new world.", true);
+      return;
+    }
+    const nameEl = document.getElementById("new-world-name");
+    const seedEl = document.getElementById("new-world-seed");
+    const name = nameEl.value.trim();
+    const seed = seedEl.value.trim();
+    if (!name) return;
+    try {
+      const data = await api("/api/worlds/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, seed }),
+      });
+      nameEl.value = "";
+      seedEl.value = "";
+      showToast(data.output || `Created world ${name}`);
+      await Promise.all([loadWorlds(), loadStatus()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function loadInstalledLoaders() {
+    try {
+      const data = await api("/api/loaders");
+      const tbody = document.getElementById("installed-loaders-tbody");
+      const installed = data.installed || [];
+      if (!installed.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty">No loaders installed yet. Install one below.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = installed.map(item => `
+        <tr>
+          <td class="mono">${esc(item.type)}</td>
+          <td class="mono muted">${esc(item.version || "installed")}</td>
+          <td class="mono muted">${esc(item.entry)}</td>
+          <td><span class="pill ${item.active ? "running" : "info"}">${item.active ? "Active" : "Installed"}</span></td>
+          <td style="text-align:right">
+            ${item.active
+              ? '<span class="muted" style="font-size:12px;">In Use</span>'
+              : `<button class="small primary" data-action="switch-loader" data-name="${esc(item.type)}">Switch</button>`}
+          </td>
+        </tr>
+      `).join("");
+    } catch (err) {
+      if (err.message !== "Authentication required") showToast(err.message, true);
+    }
+  }
+
+  async function switchLoader(type) {
+    if (serverRunning) {
+      showToast("Stop the server before switching loaders.", true);
+      return;
+    }
+    try {
+      const data = await api("/api/loaders/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type }),
+      });
+      showToast(data.output || `Switched to ${type}`);
+      await Promise.all([loadInstalledLoaders(), loadStatus()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   async function installServer() {
     const type = document.getElementById("loader-type").value;
     const isFabric = type === "fabric";
@@ -1202,7 +1555,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       });
       out.textContent = data.output || "Done.";
       showToast(`${type} installed successfully`);
-      await loadStatus();
+      await Promise.all([loadInstalledLoaders(), loadStatus()]);
     } catch (err) {
       out.textContent = err.message;
       showToast(err.message, true);
@@ -1217,6 +1570,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (action === "toggle-mod") toggleMod(name, btn.dataset.enable === "true");
     if (action === "remove-mod") removeMod(name);
     if (action === "restore-backup") restoreBackup(name);
+    if (action === "use-world") useWorld(name);
+    if (action === "switch-loader") switchLoader(name);
   });
 
   async function refreshAll() {
@@ -1339,12 +1694,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             mods = list_mods()
             backups = list_backups()
             active_type, active_entry = read_active_server_state()
+            installed_loaders = list_installed_loaders()
+            worlds = list_worlds()
+            active_world = get_active_world()
             info.update(
                 {
                     "ok": code == 0,
                     "error": err.strip() if code != 0 else "",
                     "serverType": active_type,
                     "serverEntry": active_entry,
+                    "activeWorld": active_world,
+                    "worldCount": len(worlds),
+                    "installedLoaders": len(installed_loaders),
                     "eula": get_eula_status(),
                     "totalMods": len(mods),
                     "enabledMods": sum(1 for m in mods if m["enabled"]),
@@ -1370,8 +1731,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             active_type, active_entry = read_active_server_state()
             self._send_json(
                 200,
-                {"activeType": active_type, "activeEntry": active_entry, "loaders": SUPPORTED_LOADERS},
+                {
+                    "activeType": active_type,
+                    "activeEntry": active_entry,
+                    "loaders": SUPPORTED_LOADERS,
+                    "installed": list_installed_loaders(),
+                },
             )
+            return
+
+        if path == "/api/worlds":
+            self._send_json(200, {"activeWorld": get_active_world(), "worlds": list_worlds()})
             return
 
         if path == "/api/logs":
@@ -1592,6 +1962,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
             code, out, err = run_manager(["fabric-install", mc, loader, installer], timeout=300)
             combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
             self._send_json(200 if code == 0 else 500, {"ok": code == 0, "output": combined})
+            return
+
+        if path == "/api/loaders/switch":
+            body = self._read_json()
+            if body is None:
+                return
+            stype = str(body.get("type", "")).strip().lower()
+            if stype not in SUPPORTED_LOADER_IDS:
+                self._send_json(400, {"error": f"Unsupported loader type: {stype}"})
+                return
+            code, out, err = run_manager(["switch", stype], timeout=15)
+            combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
+            self._send_json(200 if code == 0 else 400, {"ok": code == 0, "output": combined})
+            return
+
+        if path == "/api/worlds/use":
+            body = self._read_json()
+            if body is None:
+                return
+            name = str(body.get("name", "")).strip()
+            if not is_safe_filename(name):
+                self._send_json(400, {"error": "Invalid world name"})
+                return
+            code, out, err = run_manager(["world", "use", name], timeout=15)
+            combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
+            self._send_json(200 if code == 0 else 400, {"ok": code == 0, "output": combined})
+            return
+
+        if path == "/api/worlds/create":
+            body = self._read_json()
+            if body is None:
+                return
+            name = str(body.get("name", "")).strip()
+            seed = str(body.get("seed", "")).strip()
+            if not is_safe_filename(name):
+                self._send_json(400, {"error": "Invalid world name"})
+                return
+            if seed and (CONTROL_CHARS_RE.search(seed) or len(seed) > 120):
+                self._send_json(400, {"error": "Invalid world seed"})
+                return
+            args = ["world", "create", name]
+            if seed:
+                args.append(seed)
+            code, out, err = run_manager(args, timeout=15)
+            combined = "\n".join(p for p in (out.strip(), err.strip()) if p)
+            self._send_json(200 if code == 0 else 400, {"ok": code == 0, "output": combined})
             return
 
         self._send_json(404, {"error": "Not found"})

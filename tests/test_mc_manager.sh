@@ -487,6 +487,45 @@ printf 'SERVER_TYPE=neoforge\nSERVER_ENTRY=libraries/net/neoforged/neoforge/26.3
 run_mc start >/dev/null
 assert_contains "$(cat "${MOCK_STATE_DIR}/screen_calls")" "@libraries/net/neoforged/neoforge/26.3.0.1/unix_args.txt" "start launches NeoForge via unix_args.txt"
 
+# 21. switch between installed loaders without deleting existing ones
+reset_state
+mkdir -p "${TMP_ROOT}/server/.loaders"
+printf 'paper-jar' > "${TMP_ROOT}/server/paper-server.jar"
+printf 'SERVER_TYPE=paper\nSERVER_ENTRY=paper-server.jar\nLOADER_VERSION=26.3\n' > "${TMP_ROOT}/server/.loaders/paper"
+printf 'SERVER_TYPE=fabric\nSERVER_ENTRY=fabric-server-launch.jar\nLOADER_VERSION=26.4\n' > "${TMP_ROOT}/server/.loaders/fabric"
+run_mc switch paper >/dev/null
+assert_contains "$(cat "${TMP_ROOT}/server/.mc-server-type")" "SERVER_TYPE=paper" "switch activates paper"
+assert_contains "$(run_mc loaders installed)" "* paper" "loaders installed marks active loader"
+run_mc switch fabric >/dev/null
+assert_contains "$(cat "${TMP_ROOT}/server/.mc-server-type")" "SERVER_TYPE=fabric" "switch activates fabric"
+if [[ -f "${TMP_ROOT}/server/paper-server.jar" && -f "${TMP_ROOT}/server/fabric-server-launch.jar" ]]; then
+    pass "switching loaders preserves both loader files"
+else
+    fail "switching loaders preserves both loader files"
+fi
+printf '\t12345.mc-server\t(Detached)\n' > "${MOCK_STATE_DIR}/screen_list"
+if run_mc switch paper >/dev/null 2>&1; then
+    fail "switch refuses while server is running"
+else
+    pass "switch refuses while server is running"
+fi
+
+# 22. world list, create, and use
+reset_state
+run_mc world create survival_s2 123456 >/dev/null
+assert_contains "$(cat "${TMP_ROOT}/server/server.properties")" "level-name=survival_s2" "world create sets level-name"
+assert_contains "$(cat "${TMP_ROOT}/server/server.properties")" "level-seed=123456" "world create sets level-seed"
+mkdir -p "${TMP_ROOT}/server/creative_hub"
+touch "${TMP_ROOT}/server/creative_hub/level.dat"
+run_mc world use creative_hub >/dev/null
+assert_contains "$(cat "${TMP_ROOT}/server/server.properties")" "level-name=creative_hub" "world use switches level-name"
+assert_contains "$(run_mc world list)" "* creative_hub" "world list marks active world"
+if run_mc world use "../escape" >/dev/null 2>&1; then
+    fail "world use rejects path traversal"
+else
+    pass "world use rejects path traversal"
+fi
+
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]
