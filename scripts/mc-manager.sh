@@ -1482,8 +1482,10 @@ launch_ui() {
     require_cmd python3
     local ui_script="${SCRIPT_DIR}/mc-ui.py"
     [[ -f "${ui_script}" ]] || die "UI script not found: ${ui_script}"
+    local active_cfg="${CONFIG_FILE:-${DEFAULT_CONFIG_FILE}}"
     exec env \
         MC_MANAGER_SCRIPT="${SCRIPT_DIR}/$(basename -- "$0")" \
+        MC_CONFIG_FILE="${active_cfg}" \
         MC_DIR="${MC_DIR}" \
         BACKUP_DIR="${BACKUP_DIR}" \
         SERVER_TYPE="${SERVER_TYPE}" \
@@ -1511,6 +1513,7 @@ launch_ui() {
         BACKUP_ON_RESTART="${BACKUP_ON_RESTART}" \
         WEBHOOK_URL="${WEBHOOK_URL}" \
         JAR_SHA256="${JAR_SHA256}" \
+        SYSTEMD_SERVICE_NAME="${SYSTEMD_SERVICE_NAME}" \
         UI_HOST="${UI_HOST}" \
         UI_PORT="${UI_PORT}" \
         UI_TOKEN="${UI_TOKEN}" \
