@@ -396,8 +396,72 @@ EDITABLE_PROPS_KEYS = (
 
 
 def get_config_file_path() -> Path:
-    cfg = os.environ.get("CONFIG_FILE", "").strip()
+    cfg = os.environ.get("MC_CONFIG_FILE", "").strip() or os.environ.get("CONFIG_FILE", "").strip()
     return Path(cfg) if cfg else (REPO_ROOT / ".env")
+
+
+def ram_to_mb(value: str) -> float | None:
+    val = value.strip().upper()
+    if not RAM_RE.match(val):
+        return None
+    amount = int(val[:-1])
+    unit = val[-1]
+    if unit == "G":
+        return float(amount * 1024)
+    if unit == "M":
+        return float(amount)
+    if unit == "K":
+        return float(amount) / 1024.0
+    return None
+
+
+def get_system_memory() -> dict[str, int] | None:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    values_kb: dict[str, int] = {}
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            parts = rest.strip().split()
+            if parts and parts[0].isdigit():
+                values_kb[key.strip()] = int(parts[0])
+    except OSError:
+        return None
+    total_kb = values_kb.get("MemTotal")
+    if not total_kb:
+        return None
+    avail_kb = values_kb.get("MemAvailable", values_kb.get("MemFree", 0))
+    used_kb = max(0, total_kb - avail_kb)
+    return {
+        "totalMb": round(total_kb / 1024),
+        "availableMb": round(avail_kb / 1024),
+        "usedMb": round(used_kb / 1024),
+    }
+
+
+def set_eula_accepted(accepted: bool) -> None:
+    MC_DIR.mkdir(parents=True, exist_ok=True)
+    eula_path = MC_DIR / "eula.txt"
+    value = "true" if accepted else "false"
+    if eula_path.is_file():
+        lines = eula_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        out: list[str] = []
+        replaced = False
+        for line in lines:
+            if re.match(r"^\s*eula\s*=", line, re.IGNORECASE):
+                if not replaced:
+                    out.append(f"eula={value}")
+                    replaced = True
+            else:
+                out.append(line)
+        if not replaced:
+            out.append(f"eula={value}")
+        eula_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    else:
+        eula_path.write_text(f"# Updated by Fabric MC Manager Web UI\neula={value}\n", encoding="utf-8")
 
 
 def load_env_settings() -> dict[str, str]:
@@ -466,6 +530,14 @@ def validate_and_normalize_env(data: dict[str, Any]) -> dict[str, str]:
             if val and not SHA256_RE.match(val):
                 raise ValueError("JAR_SHA256 must be a 64-character hex digest")
         cleaned[key] = val
+    if "MIN_RAM" in cleaned or "MAX_RAM" in cleaned:
+        current = load_env_settings()
+        eff_min = cleaned.get("MIN_RAM", current.get("MIN_RAM", MIN_RAM))
+        eff_max = cleaned.get("MAX_RAM", current.get("MAX_RAM", MAX_RAM))
+        min_mb = ram_to_mb(eff_min)
+        max_mb = ram_to_mb(eff_max)
+        if min_mb is not None and max_mb is not None and min_mb > max_mb:
+            raise ValueError(f"MIN_RAM ({eff_min}) cannot be greater than MAX_RAM ({eff_max})")
     return cleaned
 
 
@@ -492,7 +564,14 @@ def save_env_settings(updates: dict[str, str]) -> dict[str, str]:
     for k_clean, val in remaining.items():
         formatted = f'"{val}"' if (" " in val or "\t" in val) else val
         out.append(f"{k_clean}={formatted}")
-    cfg_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".env.tmp-", dir=cfg_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out) + "\n")
+        os.replace(tmp_path, cfg_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
     for k_clean, val in updates.items():
         os.environ[k_clean] = val
@@ -1045,6 +1124,56 @@ INDEX_HTML = r"""<!DOCTYPE html>
     margin-bottom: 16px;
     display: none;
   }
+  .mem-box {
+    background: rgba(8, 12, 18, 0.72);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+  }
+  .mem-top {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+  .mem-bar {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.14);
+    overflow: hidden;
+  }
+  .mem-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #22c55e, #38bdf8);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  .chip {
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--mono);
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: #cbd5e1;
+  }
+  .chip:hover:not(:disabled) {
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #86efac;
+    background: var(--accent-dim);
+  }
 </style>
 </head>
 <body>
@@ -1268,7 +1397,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div class="card-header">
         <h2>RAM, JVM &amp; Manager Settings (.env)</h2>
-        <button class="small" onclick="loadSettings()">Reload</button>
+        <div class="row">
+          <span id="settings-cfg-pill" class="pill info">.env</span>
+          <button type="button" class="small" onclick="loadSettings()">Reload</button>
+        </div>
+      </div>
+      <div id="sys-mem-box" class="mem-box" style="display:none">
+        <div class="mem-top">
+          <span id="sys-mem-label">Host System RAM</span>
+          <span id="sys-mem-values" class="mono"></span>
+        </div>
+        <div class="mem-bar"><div id="sys-mem-fill" class="mem-bar-fill" style="width:0%"></div></div>
+      </div>
+      <div class="chip-row">
+        <span class="muted" style="font-size:12px; align-self:center; margin-right:4px;">RAM Presets:</span>
+        <button type="button" class="chip" onclick="applyRamPreset('1G','2G')">1G / 2G</button>
+        <button type="button" class="chip" onclick="applyRamPreset('2G','4G')">2G / 4G</button>
+        <button type="button" class="chip" onclick="applyRamPreset('4G','6G')">4G / 6G</button>
+        <button type="button" class="chip" onclick="applyRamPreset('4G','8G')">4G / 8G</button>
+        <button type="button" class="chip" onclick="applyRamPreset('6G','12G')">6G / 12G</button>
+        <button type="button" class="chip" onclick="applyRamPreset('8G','16G')">8G / 16G</button>
       </div>
       <form onsubmit="saveEnvSettings(event)">
         <div class="form-grid">
@@ -1290,6 +1438,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="row">
           <button type="submit" class="primary">Save Manager Settings</button>
+          <button type="button" onclick="saveEnvSettings(event, true)">Save &amp; Restart Server</button>
+          <button type="button" class="small" onclick="applyAikarsFlags()">Apply Aikar's Flags</button>
+          <button type="button" class="small" onclick="document.getElementById('cfg-EXTRA_JVM_FLAGS').value=''">Clear Flags</button>
           <span class="muted" style="font-size:12px;">Changes apply immediately to new starts/restarts.</span>
         </div>
       </form>
@@ -1298,7 +1449,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div class="card-header">
         <h2>Minecraft Server Properties (server.properties)</h2>
-        <button class="small" onclick="loadSettings()">Reload</button>
+        <div class="row">
+          <span id="props-eula-pill" class="pill warn">EULA: unknown</span>
+          <button type="button" id="btn-accept-eula" class="small primary" onclick="acceptEula()">Accept EULA</button>
+          <button type="button" class="small" onclick="loadSettings()">Reload</button>
+        </div>
       </div>
       <form onsubmit="saveServerProps(event)">
         <div class="form-grid">
@@ -1951,11 +2106,62 @@ INDEX_HTML = r"""<!DOCTYPE html>
   let cliHistory = [];
   let cliIndex = -1;
 
+  const AIKARS_FLAGS =
+    "-XX:+UnlockExperimentalVMOptions -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 " +
+    "-XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 " +
+    "-XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 " +
+    "-XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 " +
+    "-XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1";
+
+  function applyRamPreset(minRam, maxRam) {
+    document.getElementById("cfg-MIN_RAM").value = minRam;
+    document.getElementById("cfg-MAX_RAM").value = maxRam;
+    showToast(`Preset selected: ${minRam} / ${maxRam} (click Save to apply)`);
+  }
+
+  function applyAikarsFlags() {
+    document.getElementById("cfg-EXTRA_JVM_FLAGS").value = AIKARS_FLAGS;
+    showToast("Aikar's JVM flags filled in (click Save to apply)");
+  }
+
+  function renderSystemMemory(mem) {
+    const box = document.getElementById("sys-mem-box");
+    if (!box) return;
+    if (!mem || !mem.totalMb) {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "block";
+    const pct = Math.min(100, Math.round((mem.usedMb / mem.totalMb) * 100));
+    const totalGb = (mem.totalMb / 1024).toFixed(1);
+    const usedGb = (mem.usedMb / 1024).toFixed(1);
+    const availGb = (mem.availableMb / 1024).toFixed(1);
+    document.getElementById("sys-mem-label").textContent = `Host System RAM (${pct}% used)`;
+    document.getElementById("sys-mem-values").textContent = `${usedGb} GB used • ${availGb} GB free • ${totalGb} GB total`;
+    document.getElementById("sys-mem-fill").style.width = `${pct}%`;
+  }
+
+  function renderEulaBadge(status) {
+    const pill = document.getElementById("props-eula-pill");
+    const btn = document.getElementById("btn-accept-eula");
+    if (!pill || !btn) return;
+    const label = status || "unknown";
+    pill.textContent = `EULA: ${label}`;
+    pill.className = "pill " + (label === "accepted" ? "running" : "warn");
+    btn.style.display = label === "accepted" ? "none" : "";
+  }
+
   async function loadSettings() {
     try {
       const data = await api("/api/settings");
       const env = data.env || {};
       const props = data.properties || {};
+      if (data.configFile) {
+        const pill = document.getElementById("settings-cfg-pill");
+        if (pill) pill.textContent = data.configFile;
+      }
+      renderSystemMemory(data.systemMemory);
+      renderEulaBadge(data.eula);
       ENV_FIELD_IDS.forEach(k => {
         const el = document.getElementById("cfg-" + k);
         if (el && env[k] !== undefined) el.value = env[k];
@@ -1969,8 +2175,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  async function saveEnvSettings(e) {
-    e.preventDefault();
+  async function acceptEula() {
+    if (!confirm("Accept the Mojang Minecraft EULA (sets eula=true)?")) return;
+    try {
+      const data = await api("/api/settings/properties", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acceptEula: true }),
+      });
+      renderEulaBadge(data.eula);
+      showToast(data.output || "EULA accepted");
+      await loadStatus();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function saveEnvSettings(e, restartAfter = false) {
+    if (e && e.preventDefault) e.preventDefault();
     const payload = {};
     ENV_FIELD_IDS.forEach(k => {
       const el = document.getElementById("cfg-" + k);
@@ -1984,6 +2206,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       });
       showToast(data.output || "Settings saved");
       await loadStatus();
+      if (restartAfter && serverRunning) {
+        await serverAction("restart", false);
+      }
     } catch (err) {
       showToast(err.message, true);
     }
@@ -2271,7 +2496,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
-            self._send_json(200, {"env": load_env_settings(), "properties": load_server_properties()})
+            self._send_json(
+                200,
+                {
+                    "env": load_env_settings(),
+                    "properties": load_server_properties(),
+                    "eula": get_eula_status(),
+                    "configFile": str(get_config_file_path()),
+                    "systemMemory": get_system_memory(),
+                },
+            )
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -2527,11 +2761,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if body is None:
                 return
             try:
-                saved = save_server_properties(body)
+                notes: list[str] = []
+                if "acceptEula" in body:
+                    if not isinstance(body["acceptEula"], bool):
+                        raise ValueError("acceptEula must be a boolean")
+                    set_eula_accepted(body["acceptEula"])
+                    notes.append(f"eula={'true' if body['acceptEula'] else 'false'}")
+                prop_updates = {k: v for k, v in body.items() if k != "acceptEula"}
+                if prop_updates:
+                    saved = save_server_properties(prop_updates)
+                    notes.append("server.properties")
+                else:
+                    saved = load_server_properties()
+                if not notes:
+                    raise ValueError("No property or EULA changes provided")
             except (ValueError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            self._send_json(200, {"ok": True, "properties": saved, "output": "Saved server.properties"})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "eula": get_eula_status(),
+                    "properties": saved,
+                    "output": f"Saved {', '.join(notes)}",
+                },
+            )
             return
 
         if path == "/api/cli":

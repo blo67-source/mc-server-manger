@@ -378,18 +378,30 @@ class TestMcUi(unittest.TestCase):
         hdr = {"X-UI-Token": "secret-token", "Content-Type": "application/json"}
         cfg_file = self.root / ".env"
 
-        with mock.patch.dict(os.environ, {"CONFIG_FILE": str(cfg_file)}):
+        with mock.patch.dict(os.environ, {"MC_CONFIG_FILE": str(cfg_file)}):
             status, _, raw = self.req("GET", "/api/settings", headers=hdr)
             self.assertEqual(status, 200)
             sdata = json.loads(raw)
             self.assertIn("MIN_RAM", sdata["env"])
             self.assertIn("motd", sdata["properties"])
+            self.assertEqual(sdata["configFile"], str(cfg_file))
+            self.assertEqual(sdata["eula"], "accepted")
+            self.assertIn("systemMemory", sdata)
 
             # Reject invalid RAM format
             status, _, _ = self.req(
                 "POST",
                 "/api/settings/env",
                 body=json.dumps({"MIN_RAM": "4XB"}).encode("utf-8"),
+                headers=hdr,
+            )
+            self.assertEqual(status, 400)
+
+            # Reject MIN_RAM > MAX_RAM
+            status, _, _ = self.req(
+                "POST",
+                "/api/settings/env",
+                body=json.dumps({"MIN_RAM": "8G", "MAX_RAM": "4G"}).encode("utf-8"),
                 headers=hdr,
             )
             self.assertEqual(status, 400)
@@ -416,13 +428,23 @@ class TestMcUi(unittest.TestCase):
             )
             self.assertEqual(status, 400)
 
+            (self.mc_dir / "eula.txt").write_text("eula=false\n", encoding="utf-8")
             status, _, raw = self.req(
                 "POST",
                 "/api/settings/properties",
-                body=json.dumps({"motd": "My Cool Server", "max-players": "30", "difficulty": "hard"}).encode("utf-8"),
+                body=json.dumps(
+                    {
+                        "acceptEula": True,
+                        "motd": "My Cool Server",
+                        "max-players": "30",
+                        "difficulty": "hard",
+                    }
+                ).encode("utf-8"),
                 headers=hdr,
             )
             self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["eula"], "accepted")
+            self.assertIn("eula=true", (self.mc_dir / "eula.txt").read_text(encoding="utf-8"))
             props_text = (self.mc_dir / "server.properties").read_text(encoding="utf-8")
             self.assertIn("motd=My Cool Server", props_text)
             self.assertIn("difficulty=hard", props_text)
