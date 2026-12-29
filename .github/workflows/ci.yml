@@ -18,14 +18,22 @@ jobs:
         run: |
           test -x scripts/mc-manager.sh
           test -x scripts/mc-ui.py
-          bash -n scripts/mc-manager.sh
-          bash -n tests/test_mc_manager.sh
-          python3 -m py_compile scripts/mc-ui.py
+          bash -n scripts/mc-manager.sh tests/test_mc_manager.sh
+          bash -n scripts/mc-fleet.sh scripts/mc-players.sh scripts/mc-watchdog.sh scripts/mc-backup-cron.sh
+          bash -n tests/test_mc_fleet.sh tests/test_mc_players.sh
+          python3 -m py_compile scripts/mc-ui.py scripts/mc-files.py scripts/mc-plugins.py scripts/mc-modrinth.py
 
       - name: Run ShellCheck
         run: shellcheck -S warning scripts/mc-manager.sh tests/test_mc_manager.sh
 
-      - name: Run unit tests
+      - name: Run existing tests
         run: |
           bash tests/test_mc_manager.sh
           python3 -m unittest tests/test_mc_ui.py -v
+
+      - name: Run new offline tests
+        run: |
+          bash tests/test_mc_fleet.sh
+          bash tests/test_mc_players.sh
+          python3 -m unittest discover -s tests -p 'test_mc_utilities.py' -v
+          python3 -m unittest discover -s tests -p 'test_mc_modrinth.py' -v
