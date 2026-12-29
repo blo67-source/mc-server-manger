@@ -214,12 +214,27 @@ notify() {
 }
 
 STATE_FILE_NAME=".mc-server-type"
+LOADERS_DIR_NAME=".loaders"
+
+register_installed_loader() {
+    local stype="$1"
+    local sentry="$2"
+    local sver="${3:-unknown}"
+    mkdir -p -- "${MC_DIR}/${LOADERS_DIR_NAME}"
+    printf 'SERVER_TYPE=%s\nSERVER_ENTRY=%s\nLOADER_VERSION=%s\nINSTALLED_AT=%s\n' \
+        "${stype}" "${sentry}" "${sver}" "$(date '+%Y-%m-%d %H:%M:%S')" \
+        > "${MC_DIR}/${LOADERS_DIR_NAME}/${stype}"
+}
 
 write_server_state() {
     local stype="$1"
     local sentry="$2"
+    local sver="${3:-}"
     mkdir -p -- "${MC_DIR}"
     printf 'SERVER_TYPE=%s\nSERVER_ENTRY=%s\n' "${stype}" "${sentry}" > "${MC_DIR}/${STATE_FILE_NAME}"
+    if [[ -n "${sver}" ]]; then
+        register_installed_loader "${stype}" "${sentry}" "${sver}"
+    fi
 }
 
 read_server_state() {
@@ -590,6 +605,8 @@ install_jar_from_url() {
     local expected_sha256="${3:-${JAR_SHA256}}"
     local expected_sha1="${4:-}"
     local loader_type="${5:-}"
+    local target_entry="${6:-${SERVER_JAR}}"
+    local loader_version="${7:-custom}"
     require_cmd curl
     [[ -n "${url}" ]] || die "Download URL is empty."
     [[ "${url}" =~ ^https?:// ]] || die "Download URL must start with http:// or https://."
@@ -598,7 +615,7 @@ install_jar_from_url() {
     if [[ "${loader_type}" == "paper" || "${loader_type}" == "folia" || "${loader_type}" == "purpur" ]]; then
         mkdir -p -- "${MC_DIR}/plugins"
     fi
-    TMP_JAR="$(mktemp "${MC_DIR}/.update-${SERVER_JAR}.XXXXXX")"
+    TMP_JAR="$(mktemp "${MC_DIR}/.update-${target_entry}.XXXXXX")"
     trap cleanup_tmp_jar EXIT
 
     echo "Downloading ${url}..."
@@ -633,19 +650,19 @@ install_jar_from_url() {
         stop_server || die "Aborting update because the server failed to stop cleanly."
     fi
 
-    if [[ "${require_existing_backup}" -eq 1 || -f "${MC_DIR}/${SERVER_JAR}" ]]; then
+    if [[ "${require_existing_backup}" -eq 1 || -f "${MC_DIR}/${target_entry}" ]]; then
         backup_server
     fi
 
-    if [[ -f "${MC_DIR}/${SERVER_JAR}" ]]; then
-        cp -p -- "${MC_DIR}/${SERVER_JAR}" "${MC_DIR}/${SERVER_JAR}.bak"
+    if [[ -f "${MC_DIR}/${target_entry}" ]]; then
+        cp -p -- "${MC_DIR}/${target_entry}" "${MC_DIR}/${target_entry}.bak"
     fi
-    mv -f -- "${TMP_JAR}" "${MC_DIR}/${SERVER_JAR}"
+    mv -f -- "${TMP_JAR}" "${MC_DIR}/${target_entry}"
     TMP_JAR=""
     trap - EXIT
 
     if [[ -n "${loader_type}" ]]; then
-        write_server_state "${loader_type}" "${SERVER_JAR}"
+        write_server_state "${loader_type}" "${target_entry}" "${loader_version}"
     fi
 
     if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
@@ -654,8 +671,8 @@ install_jar_from_url() {
     fi
 
     local label="${loader_type:-server}"
-    echo "JAR installed (${label}): ${MC_DIR}/${SERVER_JAR}"
-    notify "[Minecraft] ${label} JAR '${SERVER_JAR}' updated."
+    echo "JAR installed (${label}): ${MC_DIR}/${target_entry}"
+    notify "[Minecraft] ${label} JAR '${target_entry}' updated."
 
     if [[ "${was_running}" -eq 1 ]]; then
         start_server
@@ -668,7 +685,7 @@ fabric_install() {
     read -r mc_ver loader_ver installer_ver <<< "${versions}"
     url="$(fabric_jar_url "${mc_ver}" "${loader_ver}" "${installer_ver}")"
     echo "Installing Fabric server (Minecraft ${mc_ver}, Loader ${loader_ver}, Installer ${installer_ver})..."
-    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "" "fabric"
+    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "" "fabric" "${SERVER_JAR}" "${mc_ver} (loader ${loader_ver})"
 }
 
 vanilla_install() {
@@ -701,7 +718,7 @@ PY
 )
     [[ -n "${url}" ]] || die "Failed to resolve Vanilla server download URL."
     echo "Installing Vanilla server (Minecraft ${resolved})..."
-    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "${sha1}" "vanilla"
+    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "${sha1}" "vanilla" "vanilla-server.jar" "${resolved}"
 }
 
 papermc_install() {
@@ -745,7 +762,7 @@ PY
 )
     [[ -n "${url}" ]] || die "Failed to resolve ${project} download URL."
     echo "Installing ${project} server (Minecraft ${resolved}, build ${build_id})..."
-    install_jar_from_url "${url}" 0 "${JAR_SHA256:-${sha256}}" "" "${project}"
+    install_jar_from_url "${url}" 0 "${JAR_SHA256:-${sha256}}" "" "${project}" "${project}-server.jar" "${resolved} (build ${build_id})"
 }
 
 purpur_install() {
@@ -769,7 +786,7 @@ print(versions[-1])
     validate_version "MC_VERSION" "${mc_ver}"
     local url="${PURPUR_API_URL%/}/v2/purpur/${mc_ver}/latest/download"
     echo "Installing Purpur server (Minecraft ${mc_ver})..."
-    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "" "purpur"
+    install_jar_from_url "${url}" 0 "${JAR_SHA256}" "" "purpur" "purpur-server.jar" "${mc_ver}"
 }
 
 quilt_install() {
@@ -846,7 +863,7 @@ PY
     if [[ ! -f "${MC_DIR}/${entry}" && -f "${MC_DIR}/${SERVER_JAR}" ]]; then
         entry="${SERVER_JAR}"
     fi
-    write_server_state "quilt" "${entry}"
+    write_server_state "quilt" "${entry}" "${resolved_mc} (loader ${resolved_loader})"
 
     if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
         printf 'eula=false\n' > "${MC_DIR}/eula.txt"
@@ -928,7 +945,7 @@ PY
     if [[ ! -f "${MC_DIR}/${entry}" ]]; then
         entry="$(cd -- "${MC_DIR}" && find libraries/net/minecraftforge/forge -name 'unix_args.txt' 2>/dev/null | sort -V | tail -n 1 || true)"
     fi
-    write_server_state "forge" "${entry:-run.sh}"
+    write_server_state "forge" "${entry:-run.sh}" "${full_ver}"
 
     if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
         printf 'eula=false\n' > "${MC_DIR}/eula.txt"
@@ -1008,7 +1025,7 @@ PY
     if [[ ! -f "${MC_DIR}/${entry}" ]]; then
         entry="$(cd -- "${MC_DIR}" && find libraries/net/neoforged/neoforge -name 'unix_args.txt' 2>/dev/null | sort -V | tail -n 1 || true)"
     fi
-    write_server_state "neoforge" "${entry:-run.sh}"
+    write_server_state "neoforge" "${entry:-run.sh}" "${resolved_ver}"
 
     if [[ ! -f "${MC_DIR}/eula.txt" ]]; then
         printf 'eula=false\n' > "${MC_DIR}/eula.txt"
@@ -1106,7 +1123,7 @@ PY
     TMP_JAR=""
     trap - EXIT
 
-    write_server_state "pumpkin" "${PUMPKIN_BINARY}"
+    write_server_state "pumpkin" "${PUMPKIN_BINARY}" "${tag}"
     echo "Pumpkin installed (${tag}, no Java required): ${MC_DIR}/${PUMPKIN_BINARY}"
     notify "[Minecraft] Pumpkin ${tag} installed."
 
@@ -1116,6 +1133,37 @@ PY
 }
 
 list_loaders() {
+    if [[ "${1:-}" == "installed" ]]; then
+        read_server_state
+        local found=0
+        if [[ -d "${MC_DIR}/${LOADERS_DIR_NAME}" ]]; then
+            local f ltype lentry lver line k v mark
+            for f in "${MC_DIR}/${LOADERS_DIR_NAME}"/*; do
+                [[ -f "${f}" ]] || continue
+                ltype="" lentry="" lver=""
+                while IFS= read -r line || [[ -n "${line}" ]]; do
+                    line="${line%$'\r'}"
+                    [[ "${line}" == *=* ]] || continue
+                    k="${line%%=*}"
+                    v="${line#*=}"
+                    case "${k}" in
+                        SERVER_TYPE) ltype="${v}" ;;
+                        SERVER_ENTRY) lentry="${v}" ;;
+                        LOADER_VERSION) lver="${v}" ;;
+                    esac
+                done < "${f}"
+                [[ -n "${ltype}" ]] || continue
+                found=1
+                mark=" "
+                [[ "${ltype}" == "${ACTIVE_SERVER_TYPE}" ]] && mark="*"
+                printf '%s %-10s %-24s %s\n' "${mark}" "${ltype}" "${lver:-unknown}" "${lentry}"
+            done
+        fi
+        if [[ "${found}" -eq 0 ]]; then
+            echo "No loaders registered in ${MC_DIR}/${LOADERS_DIR_NAME}."
+        fi
+        return 0
+    fi
     cat <<'EOF'
 Supported server types / loaders:
   fabric     Fabric modded server (meta.fabricmc.net)
@@ -1128,6 +1176,165 @@ Supported server types / loaders:
   neoforge   NeoForge modded server (maven.neoforged.net)
   pumpkin    Pumpkin fast Rust native server — no Java required (Pumpkin-MC/Pumpkin)
 EOF
+}
+
+switch_loader() {
+    local target="${1:-}"
+    [[ -n "${target}" ]] || die "Usage: $0 switch <fabric|quilt|vanilla|paper|folia|purpur|forge|neoforge|pumpkin>"
+    target="${target,,}"
+    case "${target}" in
+        fabric|quilt|vanilla|paper|folia|purpur|forge|neoforge|pumpkin) ;;
+        *) die "Unknown server type '${target}'." ;;
+    esac
+
+    if command -v screen >/dev/null 2>&1 && is_running; then
+        die "Stop the server before switching loaders."
+    fi
+
+    local reg_file="${MC_DIR}/${LOADERS_DIR_NAME}/${target}"
+    local entry=""
+    if [[ -f "${reg_file}" ]]; then
+        local line k v
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%$'\r'}"
+            [[ "${line}" == *=* ]] || continue
+            k="${line%%=*}"
+            v="${line#*=}"
+            [[ "${k}" == "SERVER_ENTRY" ]] && entry="${v}"
+        done < "${reg_file}"
+    fi
+
+    if [[ -z "${entry}" ]]; then
+        case "${target}" in
+            fabric) [[ -f "${MC_DIR}/${SERVER_JAR}" ]] && entry="${SERVER_JAR}" ;;
+            quilt) [[ -f "${MC_DIR}/quilt-server-launch.jar" ]] && entry="quilt-server-launch.jar" ;;
+            pumpkin) [[ -x "${MC_DIR}/${PUMPKIN_BINARY}" ]] && entry="${PUMPKIN_BINARY}" ;;
+            vanilla|paper|folia|purpur)
+                [[ -f "${MC_DIR}/${target}-server.jar" ]] && entry="${target}-server.jar"
+                ;;
+            forge)
+                entry="$(cd -- "${MC_DIR}" 2>/dev/null && find libraries/net/minecraftforge/forge -name 'unix_args.txt' 2>/dev/null | sort -V | tail -n 1 || true)"
+                ;;
+            neoforge)
+                entry="$(cd -- "${MC_DIR}" 2>/dev/null && find libraries/net/neoforged/neoforge -name 'unix_args.txt' 2>/dev/null | sort -V | tail -n 1 || true)"
+                ;;
+        esac
+    fi
+
+    [[ -n "${entry}" ]] || die "Loader '${target}' is not installed in ${MC_DIR}. Run: $0 install ${target}"
+    if [[ "${target}" == "pumpkin" ]]; then
+        [[ -x "${MC_DIR}/${entry}" ]] || die "Pumpkin binary not found or not executable: ${MC_DIR}/${entry}"
+    else
+        [[ -f "${MC_DIR}/${entry}" ]] || die "Loader entry not found: ${MC_DIR}/${entry}"
+    fi
+
+    write_server_state "${target}" "${entry}"
+    if [[ ! -f "${reg_file}" ]]; then
+        register_installed_loader "${target}" "${entry}" "detected"
+    fi
+    echo "Switched active loader to '${target}' (${entry})."
+}
+
+get_active_world() {
+    local props="${MC_DIR}/server.properties"
+    if [[ -f "${props}" ]]; then
+        local val
+        val="$(awk -F= '/^[[:space:]]*level-name[[:space:]]*=/{sub(/^[[:space:]]*level-name[[:space:]]*=[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "${props}")"
+        if [[ -n "${val}" ]]; then
+            printf '%s\n' "${val}"
+            return 0
+        fi
+    fi
+    printf 'world\n'
+}
+
+set_server_property() {
+    local key="$1"
+    local val="$2"
+    local props="${MC_DIR}/server.properties"
+    mkdir -p -- "${MC_DIR}"
+    python3 - "${props}" "${key}" "${val}" <<'PY'
+import pathlib, sys
+
+props_path = pathlib.Path(sys.argv[1])
+key, val = sys.argv[2], sys.argv[3]
+lines = props_path.read_text(encoding="utf-8", errors="ignore").splitlines() if props_path.is_file() else []
+out = []
+found = False
+for line in lines:
+    if line.lstrip().startswith("#") or "=" not in line:
+        out.append(line)
+        continue
+    k, _ = line.split("=", 1)
+    if k.strip() == key:
+        if not found:
+            out.append(f"{key}={val}")
+            found = True
+    else:
+        out.append(line)
+if not found:
+    out.append(f"{key}={val}")
+props_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+}
+
+world_cmd() {
+    local action="${1:-list}"
+    shift || true
+    case "${action}" in
+        list)
+            local active
+            active="$(get_active_world)"
+            echo "Active world: ${active}"
+            [[ -d "${MC_DIR}" ]] || return 0
+            local d name size mark
+            while IFS= read -r -d '' d; do
+                name="$(basename -- "${d}")"
+                if [[ -f "${d}/level.dat" || "${name}" == "${active}" ]]; then
+                    size="$(du -sh -- "${d}" 2>/dev/null | awk '{print $1}')"
+                    mark=" "
+                    [[ "${name}" == "${active}" ]] && mark="*"
+                    printf '%s %-24s %s\n' "${mark}" "${name}" "${size:-0}"
+                fi
+            done < <(find "${MC_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name 'logs' ! -name 'mods' ! -name 'plugins' ! -name 'config' ! -name 'libraries' ! -name 'versions' -print0 | sort -z)
+            ;;
+        use|select)
+            local name="${1:-}"
+            validate_basename "world name" "${name}"
+            if [[ ! "${name}" =~ ^[A-Za-z0-9._+-][A-Za-z0-9._+\ -]*$ ]]; then
+                die "Invalid world name: '${name}'."
+            fi
+            if command -v screen >/dev/null 2>&1 && is_running; then
+                die "Stop the server before switching worlds."
+            fi
+            mkdir -p -- "${MC_DIR}/${name}"
+            set_server_property "level-name" "${name}"
+            echo "Active world set to '${name}'."
+            ;;
+        create)
+            local name="${1:-}"
+            local seed="${2:-}"
+            validate_basename "world name" "${name}"
+            if [[ ! "${name}" =~ ^[A-Za-z0-9._+-][A-Za-z0-9._+\ -]*$ ]]; then
+                die "Invalid world name: '${name}'."
+            fi
+            if command -v screen >/dev/null 2>&1 && is_running; then
+                die "Stop the server before creating/activating a new world."
+            fi
+            mkdir -p -- "${MC_DIR}/${name}"
+            set_server_property "level-name" "${name}"
+            if [[ -n "${seed}" ]]; then
+                if [[ "${seed}" =~ [[:cntrl:]] ]]; then
+                    die "Seed must not contain control characters."
+                fi
+                set_server_property "level-seed" "${seed}"
+            fi
+            echo "Created and activated world '${name}'."
+            ;;
+        *)
+            die "Usage: $0 world {list|use <name>|create <name> [seed]}"
+            ;;
+    esac
 }
 
 install_server() {
@@ -1383,11 +1590,13 @@ Commands:
   backup                                   Create a timestamped .tar.gz backup and prune old archives
   backups                                  List existing backup archives (newest first)
   restore <backup.tar.gz>                  Restore a backup archive (server must be stopped)
-  loaders                                  List all supported server types / loaders (including Pumpkin)
+  loaders [installed]                      List supported loaders (or installed loaders on disk)
   install <type> [mc] [loader] [installer] Install a server loader: fabric, quilt, vanilla, paper,
                                            folia, purpur, forge, neoforge, or pumpkin
+  switch <type>                            Switch active loader without deleting other installed ones
   fabric-install [mc] [loader] [installer] Alias for: install fabric [mc] [loader] [installer]
   update-jar                               Update active server loader (or JAR_DOWNLOAD_URL if set)
+  world <list|use <name>|create <name>>    List, switch, or create Minecraft worlds
   mods <list|add|enable|disable|remove>    Manage mods in \${MC_DIR}/mods
   ui                                       Launch the web dashboard (UI_HOST:UI_PORT)
   install-service                          Install and enable a systemd unit for this manager
@@ -1423,10 +1632,12 @@ case "${1:-}" in
     backup) backup_server ;;
     backups) list_backups ;;
     restore) shift; restore_backup "${1:-}" ;;
-    loaders) list_loaders ;;
+    loaders) shift; list_loaders "${1:-}" ;;
     install) shift; install_server "$@" ;;
+    switch) shift; switch_loader "${1:-}" ;;
     fabric-install) shift; fabric_install "${1:-${MC_VERSION}}" "${2:-${FABRIC_LOADER_VERSION}}" "${3:-${FABRIC_INSTALLER_VERSION}}" ;;
     update-jar) update_jar ;;
+    world|worlds) shift; world_cmd "$@" ;;
     mods) shift; mods_cmd "$@" ;;
     ui) launch_ui ;;
     install-service) install_service ;;

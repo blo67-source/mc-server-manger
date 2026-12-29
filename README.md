@@ -56,10 +56,12 @@ cp .env.example .env
 | `./scripts/mc-manager.sh backup` | Create a timestamped `.tar.gz` backup and prune to `KEEP_BACKUPS` |
 | `./scripts/mc-manager.sh backups` | List existing backup archives (newest first) |
 | `./scripts/mc-manager.sh restore <file.tar.gz>` | Restore a backup archive (server must be stopped) |
-| `./scripts/mc-manager.sh loaders` | List all supported server types / loaders (including Pumpkin) |
+| `./scripts/mc-manager.sh loaders [installed]` | List supported loaders or installed loaders on disk |
 | `./scripts/mc-manager.sh install <type> [mc] [loader] [installer]` | Install Fabric, Quilt, Vanilla, Paper, Folia, Purpur, Forge, NeoForge, or Pumpkin |
+| `./scripts/mc-manager.sh switch <type>` | Switch active loader anytime without deleting other installed ones |
 | `./scripts/mc-manager.sh fabric-install [mc] [loader] [installer]` | Alias for `install fabric [mc] [loader] [installer]` |
 | `./scripts/mc-manager.sh update-jar` | Update the active loader (or `JAR_DOWNLOAD_URL` if set), keeping `.bak` |
+| `./scripts/mc-manager.sh world <list\|use <name>\|create <name> [seed]>` | List, switch, or create worlds (`level-name` / `level-seed`) |
 | `./scripts/mc-manager.sh mods list` | List enabled/disabled mods in `${MC_DIR}/mods` |
 | `./scripts/mc-manager.sh mods add <path\|url>` | Install a validated `.jar` mod from a local file or URL |
 | `./scripts/mc-manager.sh mods enable <name>` | Enable a `.jar.disabled` mod |
