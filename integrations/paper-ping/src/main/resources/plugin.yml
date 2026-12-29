@@ -1,0 +1,8 @@
+name: McFleetPing
+version: '0.1.0'
+main: io.github.blo67source.mcfleet.PingPlugin
+api-version: '1.21.4'
+commands:
+  mcfleetping:
+    description: Show estimated ping for a connected player to the local console
+    usage: /mcfleetping <player>

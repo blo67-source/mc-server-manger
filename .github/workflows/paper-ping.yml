@@ -1,0 +1,24 @@
+name: Paper plugin build
+on:
+  push:
+    branches: [main]
+    paths: ['integrations/paper-ping/**', '.github/workflows/paper-ping.yml']
+  pull_request:
+    paths: ['integrations/paper-ping/**', '.github/workflows/paper-ping.yml']
+permissions:
+  contents: read
+jobs:
+  build-paper-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: mvn -B -f integrations/paper-ping/pom.xml package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-fleet-ping
+          path: integrations/paper-ping/target/mc-fleet-ping-0.1.0.jar
+          if-no-files-found: error
