@@ -10,7 +10,7 @@ Install the required tools on your Linux machine (Ubuntu/Debian example):
 
 ```bash
 sudo apt update
-sudo apt install -y git screen curl tar unzip python3 openjdk-21-jre-headless
+sudo apt install -y git screen curl tar unzip util-linux python3 openjdk-21-jre-headless
 ```
 
 > **Java version tip:** Modern Minecraft (`1.20.5+` / `1.21+`) requires **Java 21**. Older versions may need Java 17 or Java 8. Check with:

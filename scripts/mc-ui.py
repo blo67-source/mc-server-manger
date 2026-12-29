@@ -11,6 +11,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import tempfile
 import urllib.error
@@ -128,15 +130,37 @@ def format_size(num_bytes: int) -> str:
 def run_manager(args: list[str], timeout: int = 120) -> tuple[int, str, str]:
     sub_env = os.environ.copy()
     sub_env.pop("UI_TOKEN", None)
-    proc = subprocess.run(
-        [str(MANAGER_SCRIPT), *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        shell=False,
-        env=sub_env,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+    try:
+        with subprocess.Popen(
+            [str(MANAGER_SCRIPT), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            env=sub_env,
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+                return proc.returncode, stdout, stderr
+            except subprocess.TimeoutExpired:
+                # Give the shell and children time to run cleanup traps before
+                # forcefully terminating them (important during live backups).
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    stdout, stderr = proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    stdout, stderr = proc.communicate()
+                return 124, stdout, f"{stderr}\nManager command timed out after {timeout}s."
+    except OSError as exc:
+        return 1, "", f"Could not run manager: {exc}"
 
 
 def parse_stats_output(stdout: str) -> dict[str, Any]:
@@ -195,23 +219,29 @@ def list_mods() -> list[dict[str, Any]]:
 def list_backups() -> list[dict[str, Any]]:
     if not BACKUP_DIR.is_dir():
         return []
-    entries = [
-        p
-        for p in BACKUP_DIR.iterdir()
-        if p.is_file() and p.name.startswith("mc_backup_") and p.name.endswith(".tar.gz")
-    ]
-    entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     result: list[dict[str, Any]] = []
-    for entry in entries:
-        st = entry.stat()
+    for entry in BACKUP_DIR.iterdir():
+        if not entry.name.startswith("mc_backup_") or not entry.name.endswith(".tar.gz"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            st = entry.stat()
+        except FileNotFoundError:
+            # Retention pruning can remove archives during status polling.
+            continue
         result.append(
             {
                 "name": entry.name,
                 "sizeBytes": st.st_size,
                 "size": format_size(st.st_size),
                 "modified": dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "_mtime": st.st_mtime,
             }
         )
+    result.sort(key=lambda item: item["_mtime"], reverse=True)
+    for item in result:
+        del item["_mtime"]
     return result
 
 
@@ -337,7 +367,7 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
-def list_worlds() -> list[dict[str, Any]]:
+def list_worlds(*, include_sizes: bool = True) -> list[dict[str, Any]]:
     if not MC_DIR.is_dir():
         return []
     active = get_active_world()
@@ -348,6 +378,9 @@ def list_worlds() -> list[dict[str, Any]]:
             continue
         has_level_dat = (entry / "level.dat").is_file()
         if not has_level_dat and entry.name != active:
+            continue
+        if not include_sizes:
+            worlds.append({"name": entry.name})
             continue
         size_bytes = _dir_size_bytes(entry)
         st = entry.stat()
@@ -413,6 +446,18 @@ def ram_to_mb(value: str) -> float | None:
     if unit == "K":
         return float(amount) / 1024.0
     return None
+
+
+def get_disk_usage(path: Path) -> dict[str, int] | None:
+    """Return filesystem usage for the nearest existing parent of a directory."""
+    try:
+        target = path.resolve()
+        while not target.exists() and target != target.parent:
+            target = target.parent
+        usage = shutil.disk_usage(target)
+        return {"totalBytes": usage.total, "freeBytes": usage.free, "usedBytes": usage.used}
+    except (OSError, RuntimeError):
+        return None
 
 
 def get_system_memory() -> dict[str, int] | None:
@@ -929,6 +974,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .stat-card progress { width: 100%; height: 6px; accent-color: #22c55e; margin-top: 8px; }
+  .stat-card progress.low-space { accent-color: #f59e0b; }
+  .disk-detail { color: var(--muted); font-size: 11px; margin-top: 4px; }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1218,6 +1266,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="stat-card"><div class="label">Uptime</div><div class="value" id="stat-uptime">—</div></div>
       <div class="stat-card"><div class="label">Mods</div><div class="value" id="stat-mods">—</div></div>
       <div class="stat-card"><div class="label">Backups</div><div class="value" id="stat-backups">—</div></div>
+      <div class="stat-card"><div class="label">Server disk free</div><div class="value" id="stat-server-disk">—</div><progress id="server-disk-meter" max="100" value="0" aria-label="Server filesystem used"></progress><div class="disk-detail" id="server-disk-detail"></div></div>
+      <div class="stat-card"><div class="label">Backup disk free</div><div class="value" id="stat-backup-disk">—</div><progress id="backup-disk-meter" max="100" value="0" aria-label="Backup filesystem used"></progress><div class="disk-detail" id="backup-disk-detail"></div></div>
     </div>
 
     <div class="card">
@@ -1608,6 +1658,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
     });
   }
 
+  function renderDisk(kind, disk) {
+    const value = document.getElementById(`stat-${kind}-disk`);
+    const meter = document.getElementById(`${kind}-disk-meter`);
+    const detail = document.getElementById(`${kind}-disk-detail`);
+    if (!disk || disk.totalBytes <= 0) {
+      value.textContent = "Unavailable";
+      meter.hidden = true;
+      detail.textContent = "";
+      return;
+    }
+    const percentUsed = Math.round(100 * (1 - disk.freeBytes / disk.totalBytes));
+    const gib = bytes => (bytes / (1024 ** 3)).toFixed(1) + " GiB";
+    value.textContent = gib(disk.freeBytes);
+    meter.hidden = false;
+    meter.value = percentUsed;
+    meter.classList.toggle("low-space", percentUsed >= 90);
+    detail.textContent = `${percentUsed}% used · ${gib(disk.totalBytes)} total` + (percentUsed >= 90 ? " · Low space" : "");
+  }
+
   async function loadStatus() {
     try {
       const data = await api("/api/status");
@@ -1629,6 +1698,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.getElementById("stat-uptime").textContent = p ? p.elapsed : "—";
       document.getElementById("stat-mods").textContent = `${data.enabledMods}/${data.totalMods}`;
       document.getElementById("stat-backups").textContent = String(data.backupCount);
+      renderDisk("server", data.storage?.server);
+      renderDisk("backup", data.storage?.backups);
       document.getElementById("worlds-tab-count").textContent = `(${data.worldCount ?? 0})`;
       document.getElementById("mods-tab-count").textContent = `(${data.totalMods})`;
       document.getElementById("backups-tab-count").textContent = `(${data.backupCount})`;
@@ -1658,6 +1729,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
         `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`
       ).join("");
     } catch (err) {
+      const pill = document.getElementById("status-pill");
+      pill.className = "pill";
+      pill.textContent = "STATUS UNKNOWN";
       if (err.message !== "Authentication required") showToast(err.message, true);
     }
   }
@@ -2297,12 +2371,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
 
   refreshAll();
-  setInterval(() => {
-    if (document.getElementById("auto-refresh").checked) {
-      loadStatus();
+  let polling = false;
+  setInterval(async () => {
+    if (polling || !document.getElementById("auto-refresh").checked) return;
+    polling = true;
+    try {
+      const requests = [loadStatus()];
       if (document.getElementById("panel-overview").classList.contains("active")) {
-        loadLogs();
+        requests.push(loadLogs());
       }
+      await Promise.all(requests);
+    } finally {
+      polling = false;
     }
   }, 5000);
 </script>
@@ -2366,7 +2446,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not UI_TOKEN:
             return True
         provided = self.headers.get("X-UI-Token", "")
-        if hmac.compare_digest(provided, UI_TOKEN):
+        if hmac.compare_digest(provided.encode("utf-8"), UI_TOKEN.encode("utf-8")):
             return True
         self._send_json(401, {"error": "Unauthorized"})
         return False
@@ -2413,7 +2493,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             backups = list_backups()
             active_type, active_entry = read_active_server_state()
             installed_loaders = list_installed_loaders()
-            worlds = list_worlds()
+            worlds = list_worlds(include_sizes=False)
             active_world = get_active_world()
             info.update(
                 {
@@ -2428,6 +2508,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "totalMods": len(mods),
                     "enabledMods": sum(1 for m in mods if m["enabled"]),
                     "backupCount": len(backups),
+                    "storage": {"server": get_disk_usage(MC_DIR), "backups": get_disk_usage(BACKUP_DIR)},
                     "config": {
                         "mcDir": str(MC_DIR),
                         "backupDir": str(BACKUP_DIR),
@@ -2442,7 +2523,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     },
                 }
             )
-            self._send_json(200, info)
+            self._send_json(200 if code == 0 else 503, info)
             return
 
         if path == "/api/loaders":

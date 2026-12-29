@@ -72,6 +72,9 @@ if [[ "${1:-}" == "-dmS" ]]; then
     exit 0
 fi
 if [[ "${1:-}" == "-S" ]]; then
+    if [[ -n "${MOCK_SCREEN_FAIL_COMMAND:-}" && "$*" == *"${MOCK_SCREEN_FAIL_COMMAND}"* ]]; then
+        exit 1
+    fi
     if [[ "${MOCK_STOP_SUCCEEDS:-1}" == "1" && "$*" == *"stop"* ]]; then
         rm -f "${STATE}/screen_list"
     fi
@@ -245,6 +248,41 @@ assert_contains "${calls}" "save-all flush" "backup sends save-all flush when ru
 assert_contains "${calls}" "save-on" "backup sends save-on after tar"
 backup_count="$(find "${TMP_ROOT}/backups" -name 'mc_backup_*.tar.gz' | wc -l)"
 assert_eq "${backup_count}" "2" "backup rotates to KEEP_BACKUPS"
+
+# A partial live-backup failure must not leave world saving disabled or publish
+# an archive. Two backups in one second must not overwrite each other.
+reset_state
+printf '\t12345.mc-server\t(Detached)\n' > "${MOCK_STATE_DIR}/screen_list"
+if MOCK_SCREEN_FAIL_COMMAND="save-all flush" run_mc backup >/dev/null 2>&1; then
+    fail "backup fails when save-all flush cannot be sent"
+else
+    pass "backup fails when save-all flush cannot be sent"
+fi
+assert_contains "$(cat "${MOCK_STATE_DIR}/screen_calls")" "save-on" "failed flush still sends save-on"
+assert_eq "$(find "${TMP_ROOT}/backups" -name '*.tar.gz' | wc -l)" "0" "failed flush leaves no archive or temporary file"
+
+reset_state
+run_mc backup >/dev/null
+run_mc backup >/dev/null
+assert_eq "$(find "${TMP_ROOT}/backups" -name 'mc_backup_*.tar.gz' | wc -l)" "2" "backups never overwrite a previous archive"
+
+# A held directory lock makes a competing backup or restore fail immediately.
+archive="$(run_mc backups | awk 'NR==1 {print $1}')"
+(
+    flock -x 9
+    if run_mc backup >/dev/null 2>&1; then
+        exit 1
+    fi
+    if run_mc restore "${archive}" >/dev/null 2>&1; then
+        exit 1
+    fi
+) 9<"${TMP_ROOT}/backups" && pass "backup and restore reject a competing operation" || fail "backup and restore reject a competing operation"
+
+if MC_DIR="${TMP_ROOT}/server" BACKUP_DIR="${TMP_ROOT}/server" "${SCRIPT}" backup >/dev/null 2>&1; then
+    fail "backup refuses BACKUP_DIR equal to MC_DIR"
+else
+    pass "backup refuses BACKUP_DIR equal to MC_DIR"
+fi
 
 # 7. notify escapes JSON safely
 reset_state

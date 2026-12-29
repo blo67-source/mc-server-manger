@@ -417,6 +417,14 @@ prune_backups() {
     done
 }
 
+# Serialize backup and restore against the same backup directory (including CLI
+# and web requests). A directory descriptor avoids leaving a stale lock file.
+lock_backups() {
+    require_cmd flock
+    exec {backup_lock_fd}<"${BACKUP_DIR}"
+    flock -n "${backup_lock_fd}" || die "Another backup or restore is in progress."
+}
+
 backup_server() {
     require_cmd tar
     require_cmd find
@@ -425,38 +433,49 @@ backup_server() {
     [[ -d "${MC_DIR}" ]] || die "Server directory not found: ${MC_DIR}"
 
     mkdir -p -- "${BACKUP_DIR}"
-    local file tmp_file tar_status=0 save_paused=0
+    local backup_lock_fd
+    lock_backups
+    local file tmp_file tar_status=0 live_backup=0
     local mc_abs backup_abs
     local -a tar_args=()
     mc_abs="$(readlink -f -- "${MC_DIR}")"
     backup_abs="$(readlink -f -- "${BACKUP_DIR}")"
+    [[ "${backup_abs}" != "${mc_abs}" ]] || die "BACKUP_DIR must not equal MC_DIR."
     if [[ "${backup_abs}" == "${mc_abs}/"* ]]; then
         local rel_backup="${backup_abs#"${mc_abs}/"}"
         tar_args+=("--exclude=./${rel_backup}" "--exclude=${rel_backup}")
     fi
 
-    file="mc_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
-    tmp_file="${BACKUP_DIR}/.${file}.tmp"
+    # The random suffix prevents backups made in the same second from colliding.
+    tmp_file="$(mktemp --suffix=.tar.gz "${BACKUP_DIR}/.mc_backup_$(date +%Y%m%d_%H%M%S)_XXXXXX")"
+    file="$(basename -- "${tmp_file}")"
+    file="${file#.}"
 
     _backup_tmp="${tmp_file}"
     _backup_save_paused=0
     cleanup_backup() {
         if [[ "${_backup_save_paused:-0}" -eq 1 ]]; then
-            send_screen_cmd "save-on" || true
+            if ! send_screen_cmd "save-on"; then
+                echo "Warning: could not send save-on; check the server console." >&2
+            fi
             _backup_save_paused=0
         fi
         if [[ -n "${_backup_tmp:-}" && -f "${_backup_tmp}" ]]; then
             rm -f -- "${_backup_tmp}"
         fi
     }
-    trap cleanup_backup EXIT INT TERM
+    trap cleanup_backup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     if command -v screen >/dev/null 2>&1 && is_running; then
-        if send_screen_cmd "save-off" && send_screen_cmd "save-all flush"; then
-            save_paused=1
-            _backup_save_paused=1
-            sleep 2
-        fi
+        # Register cleanup BEFORE sending save-off: a failed flush must still
+        # restore automatic saving and must not publish an uncertain archive.
+        _backup_save_paused=1
+        send_screen_cmd "save-off" || die "Could not pause automatic saving."
+        send_screen_cmd "save-all flush" || die "Could not request a world flush."
+        live_backup=1
+        sleep 2
     fi
 
     if tar -czf "${tmp_file}" "${tar_args[@]}" -C "${MC_DIR}" .; then
@@ -465,28 +484,28 @@ backup_server() {
         tar_status=$?
     fi
 
-    if [[ "${save_paused}" -eq 1 ]]; then
-        send_screen_cmd "save-on" || true
+    if [[ "${_backup_save_paused}" -eq 1 ]]; then
+        send_screen_cmd "save-on" || die "Could not resume automatic saving."
         _backup_save_paused=0
     fi
 
     # GNU tar exits 1 when files change during a live read; 2+ is a fatal error.
-    if [[ "${tar_status}" -eq 1 && "${save_paused}" -eq 1 ]]; then
+    if [[ "${tar_status}" -eq 1 && "${live_backup}" -eq 1 ]]; then
         echo "Warning: some files changed while backing up the running server." >&2
     elif [[ "${tar_status}" -ne 0 ]]; then
-        rm -f -- "${tmp_file}"
-        _backup_tmp=""
-        trap - EXIT INT TERM
         die "Backup failed (tar exit code ${tar_status})."
     fi
 
-    mv -f -- "${tmp_file}" "${BACKUP_DIR}/${file}"
+    # Atomically publish without replacing an existing archive, even on collision.
+    ln -T -- "${tmp_file}" "${BACKUP_DIR}/${file}"
+    rm -f -- "${tmp_file}"
     _backup_tmp=""
     trap - EXIT INT TERM
     prune_backups
 
     echo "Backup created: ${BACKUP_DIR}/${file}"
     notify "[Minecraft] Backup created: ${file}"
+    exec {backup_lock_fd}<&-
 }
 
 list_backups() {
@@ -510,6 +529,9 @@ restore_backup() {
 
     local full_path="${BACKUP_DIR}/${archive}"
     [[ -f "${full_path}" ]] || die "Backup not found: ${full_path}"
+    local backup_lock_fd
+    lock_backups
+    [[ -f "${full_path}" ]] || die "Backup no longer exists: ${full_path}"
 
     if command -v screen >/dev/null 2>&1 && is_running; then
         die "Stop the server before restoring a backup."
@@ -538,6 +560,7 @@ PY
     tar -xzf "${full_path}" --no-same-owner --no-same-permissions -C "${MC_DIR}"
     echo "Restored backup: ${archive} -> ${MC_DIR}"
     notify "[Minecraft] Restored backup: ${archive}"
+    exec {backup_lock_fd}<&-
 }
 
 resolve_fabric_latest() {
